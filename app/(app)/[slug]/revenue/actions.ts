@@ -628,6 +628,11 @@ export type Invoice = {
   account_fee_total: number | null;
   account_booking_fee_total: number | null;
   account_booking_fee_count: number | null;
+  // 0012_invoice_statement_card_credit.sql. Stripe's fee on business
+  // statements charged by card this period, given back (capped at their
+  // booking fees). NOT in amount_due; subtracted in total_due. NULL = none.
+  account_card_processing_credit: number | null;
+  account_card_processing_count: number | null;
 };
 
 export async function listInvoices(
@@ -787,6 +792,28 @@ async function computeInvoiceRows(
     perCompany.set(r.company_id, e);
   }
 
+  // Stripe's fee on business statements charged by card this month, given back
+  // (mgcj 20261201050000). A spoke without the function has none. A charge
+  // whose fee isn't read yet would under-credit the company: refuse instead.
+  const credits = new Map<string, { amount: number; count: number }>();
+  {
+    const { data: cr, error: crErr } = await spokeSupabase(spoke)
+      .rpc("ops_statement_card_credits", { p_from: start, p_to: next });
+    if (crErr && !isMissingSchema(crErr)) return { ok: false, error: crErr.message };
+    const missing = (cr ?? []).reduce((n: number, r: { missing: number }) => n + Number(r.missing), 0);
+    if (missing > 0) {
+      return {
+        ok: false,
+        error: `Stripe's fee on ${missing} business statement charge${missing === 1 ? "" : "s"} this month hasn't been read yet, ` +
+          "so the card processing credit would be short. It is read on the next scheduled tick; try again in a few minutes.",
+      };
+    }
+    for (const r of (cr ?? []) as { company_id: string; statements: number; credit_total: number }[]) {
+      const amount = round2(Number(r.credit_total));
+      if (amount > 0) credits.set(r.company_id, { amount, count: Number(r.statements) });
+    }
+  }
+
   // Fees returned during the month. A company with a return and no rides this
   // month still gets a document: the return is what it needs to adjust its
   // input tax credit by.
@@ -797,7 +824,10 @@ async function computeInvoiceRows(
     return { ok: false, error: (e as Error).message };
   }
   const returnedBy = new Map(returns.map((f) => [f.companyId, f]));
-  const unseen = returns.filter((f) => !perCompany.has(f.companyId)).map((f) => f.companyId);
+  const unseen = [...new Set([
+    ...returns.map((f) => f.companyId),
+    ...credits.keys(),
+  ])].filter((id) => !perCompany.has(id));
   if (unseen.length > 0) {
     const { data: cs, error: cErr } = await spokeSupabase(spoke)
       .from("companies")
@@ -867,7 +897,8 @@ async function computeInvoiceRows(
   const out: ComputedInvoice[] = [...perCompany.entries()]
     .filter(
       ([companyId, e]) =>
-        e.cash.fares > 0 || e.card.fares > 0 || e.account.fares > 0 || returnedBy.has(companyId),
+        e.cash.fares > 0 || e.card.fares > 0 || e.account.fares > 0 || returnedBy.has(companyId)
+        || credits.has(companyId),
     )
     .map(([companyId, e]) => {
       const bookingFee = round2(e.cash.bookingFee);
@@ -881,6 +912,7 @@ async function computeInvoiceRows(
       const ret = returnedBy.get(companyId);
       const taxed = cashTax > 0 || cardTax > 0 || (ret?.tax ?? 0) > 0;
       const t = taxed ? taxByCompany.get(companyId) : undefined;
+      const credit = credits.get(companyId);
       return {
         project_slug: spoke.slug,
         company_id: companyId,
@@ -903,13 +935,15 @@ async function computeInvoiceRows(
         account_fee_total: e.account.rides > 0 ? accountFee : null,
         account_booking_fee_total: accountBookingFee > 0 ? accountBookingFee : null,
         account_booking_fee_count: e.account.bookingRides > 0 ? e.account.bookingRides : null,
+        account_card_processing_credit: credit ? credit.amount : null,
+        account_card_processing_count: credit ? credit.count : null,
         // The label/rate print beside whichever section carries tax. The
         // company's current rate if it is readable, else a bare "Tax" line:
         // the AMOUNT is what was actually charged either way.
         tax_label: taxed ? (t?.label ?? "Tax") : null,
         tax_rate_percent: taxed ? (t?.ratePercent ?? null) : null,
         tax_amount: cashTax > 0 ? cashTax : null,
-        total_due: round2(fee + cashTax),
+        total_due: round2(fee + cashTax - (credit?.amount ?? 0)),
         ride_count: e.cash.rides,
         card_fares_total: round2(e.card.fares),
         card_fee_total: round2(e.card.fee),
@@ -976,6 +1010,8 @@ type BuiltInvoicePdf = {
   bookingFees: { amount: number; rideCount: number } | null;
   /** Rides billed to business accounts, inside amountDue. NULL = none. */
   account: InvoiceAccountSection | null;
+  /** Stripe's fee on business statements charged by card, given back. NULL = none. */
+  processingCredit: { amount: number; count: number } | null;
   tax: InvoiceTaxLine | null;
   totalDue: number;
   paymentInstructions: string | null;
@@ -996,7 +1032,7 @@ async function buildAndStoreInvoicePdf(
   const { data: invoice, error: invErr } = await supabaseAdmin
     .from("invoices")
     .select(
-      "id, company_id, company_name, period_month, cash_fares_total, fee_percent, ride_count, amount_due, invoice_number, tax_label, tax_rate_percent, tax_amount, total_due, card_fares_total, card_fee_total, card_tax_amount, card_ride_count, card_fee_returned, card_tax_returned, card_fee_return_count, cash_booking_fee_total, cash_booking_fee_count, account_fares_total, account_ride_count, account_fee_total, account_booking_fee_total, account_booking_fee_count",
+      "id, company_id, company_name, period_month, cash_fares_total, fee_percent, ride_count, amount_due, invoice_number, tax_label, tax_rate_percent, tax_amount, total_due, card_fares_total, card_fee_total, card_tax_amount, card_ride_count, card_fee_returned, card_tax_returned, card_fee_return_count, cash_booking_fee_total, cash_booking_fee_count, account_fares_total, account_ride_count, account_fee_total, account_booking_fee_total, account_booking_fee_count, account_card_processing_credit, account_card_processing_count",
     )
     .eq("id", invoiceId)
     .maybeSingle();
@@ -1059,6 +1095,8 @@ type InvoicePdfRow = Pick<
   | "account_fee_total"
   | "account_booking_fee_total"
   | "account_booking_fee_count"
+  | "account_card_processing_credit"
+  | "account_card_processing_count"
 > & { id?: string };
 
 // Row -> PDF bytes. Reads the company's billing details and platform settings;
@@ -1164,6 +1202,9 @@ async function renderInvoicePdf(
               : null,
         }
       : null;
+  const creditAmount = Number(invoice.account_card_processing_credit ?? 0);
+  const processingCredit =
+    creditAmount > 0 ? { amount: creditAmount, count: invoice.account_card_processing_count ?? 0 } : null;
 
   const pdfBytes = await buildInvoicePdf({
     invoiceNumber,
@@ -1178,6 +1219,7 @@ async function renderInvoicePdf(
     amountDue: Number(invoice.amount_due),
     bookingFees,
     account,
+    processingCredit,
     tax,
     card,
     totalDue,
@@ -1198,6 +1240,7 @@ async function renderInvoicePdf(
       amountDue: Number(invoice.amount_due),
       bookingFees,
       account,
+      processingCredit,
       tax,
       totalDue,
       paymentInstructions: settingsRes.data.paymentInstructions,
@@ -1295,6 +1338,7 @@ export async function sendInvoice(
     amountDue,
     bookingFees,
     account,
+    processingCredit,
     tax,
     totalDue,
     paymentInstructions,
@@ -1330,6 +1374,7 @@ export async function sendInvoice(
         amountDue,
         bookingFees,
         account,
+        processingCredit,
         tax,
         totalDue,
         cashFaresTotal,

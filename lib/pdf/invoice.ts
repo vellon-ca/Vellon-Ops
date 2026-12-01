@@ -82,7 +82,13 @@ export type InvoicePdfInput = {
       tax: InvoiceTaxLine | null;
     } | null;
   } | null;
-  /** amountDue + tax (cash only). Equals amountDue when `tax` is null. */
+  /**
+   * Stripe's fee on business statements charged by card this period, given
+   * back to the company (0012; capped at those statements' booking fees).
+   * Subtracted after tax. NULL = no line.
+   */
+  processingCredit?: { amount: number; count: number } | null;
+  /** amountDue + tax - processingCredit. Equals amountDue when neither is set. */
   totalDue: number;
   vellon: {
     legalName: string | null;
@@ -325,6 +331,18 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
     row("Subtotal", money(input.amountDue));
     y -= 18;
     row(taxText(input.tax), money(input.tax.amount));
+    y -= 6;
+  }
+  if (input.processingCredit) {
+    // The business paid the booking fees above in one card charge per
+    // statement; what the card processor kept on those charges comes back to
+    // the company. Never name Stripe on the company's document.
+    const n = input.processingCredit.count;
+    y -= 18;
+    row(
+      `Card processing on business statements (${n} charge${n === 1 ? "" : "s"})`,
+      `-${money(input.processingCredit.amount)}`,
+    );
     y -= 6;
   }
   y -= 18;
