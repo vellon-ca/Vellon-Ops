@@ -85,10 +85,11 @@ export type InvoicePdfInput = {
   /**
    * Stripe's fee on business statements charged by card this period, given
    * back to the company (0012; capped at those statements' booking fees).
-   * Subtracted after tax. NULL = no line.
+   * PRE-TAX and already subtracted from amountDue; the tax in it is already
+   * off `tax`. Printed before the subtotal. NULL = no line.
    */
   processingCredit?: { amount: number; count: number } | null;
-  /** amountDue + tax - processingCredit. Equals amountDue when neither is set. */
+  /** amountDue + tax. Equals amountDue when there is no tax. */
   totalDue: number;
   vellon: {
     legalName: string | null;
@@ -251,7 +252,12 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
   const accountPayable = input.account
     ? input.account.fee + (input.account.bookingFees?.amount ?? 0)
     : 0;
-  row(`Platform fee (${input.feePercent}%)`, money(input.amountDue - bookingFee - accountPayable));
+  // amountDue is net of the processing credit (pre-tax); add it back here.
+  const creditPre = input.processingCredit?.amount ?? 0;
+  row(
+    `Platform fee (${input.feePercent}%)`,
+    money(input.amountDue + creditPre - bookingFee - accountPayable),
+  );
   if (input.bookingFees) {
     // Collected from passengers by the driver, on top of the fare; Vellon's.
     y -= 18;
@@ -326,23 +332,26 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
   rule(y, rgb(0.8, 0.8, 0.8));
 
   // ── Total: the cash fee, its tax, what is owed ───────────────────────
-  if (input.tax) {
-    y -= 18;
-    row("Subtotal", money(input.amountDue));
-    y -= 18;
-    row(taxText(input.tax), money(input.tax.amount));
-    y -= 6;
-  }
   if (input.processingCredit) {
     // The business paid the booking fees above in one card charge per
     // statement; what the card processor kept on those charges comes back to
-    // the company. Never name Stripe on the company's document.
+    // the company. PRE-TAX, before the subtotal: no tax is charged on money
+    // that went to the processor, so the tax line below is already net of it.
+    // Never name Stripe on the company's document.
     const n = input.processingCredit.count;
     y -= 18;
     row(
       `Card processing on business statements (${n} charge${n === 1 ? "" : "s"})`,
       `-${money(input.processingCredit.amount)}`,
     );
+  }
+  if (input.tax) {
+    y -= 18;
+    row("Subtotal", money(input.amountDue));
+    y -= 18;
+    row(taxText(input.tax), money(input.tax.amount));
+    y -= 6;
+  } else if (input.processingCredit) {
     y -= 6;
   }
   y -= 18;

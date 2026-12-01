@@ -19,7 +19,8 @@ export function buildInvoiceEmailHtml(params: {
     fee: number;
     bookingFees: { amount: number; rideCount: number } | null;
   } | null;
-  /** Stripe's fee on business statements charged by card, given back (0012). NULL = none. */
+  /** Stripe's fee on business statements charged by card, given back (0012). PRE-TAX,
+   *  already off amountDue (its tax already off `tax`). NULL = none. */
   processingCredit?: { amount: number; count: number } | null;
   /** NULL = no tax line, which is correct while Vellon is unregistered. */
   tax: { label: string; ratePercent: number | null; amount: number } | null;
@@ -79,7 +80,7 @@ export function buildInvoiceEmailHtml(params: {
       </tr>
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Platform fee</td>
-        <td style="padding: 8px 0; font-size: 13px;">${feePercent}% — $${(amountDue - (bookingFees?.amount ?? 0) - accountTotal).toFixed(2)}</td>
+        <td style="padding: 8px 0; font-size: 13px;">${feePercent}% — $${(amountDue + (processingCredit?.amount ?? 0) - (bookingFees?.amount ?? 0) - accountTotal).toFixed(2)}</td>
       </tr>
       ${
         bookingFees
@@ -112,20 +113,20 @@ export function buildInvoiceEmailHtml(params: {
           : ""
       }
       ${
-        tax
-          ? `
-      <tr>
-        <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">${tax.label}${tax.ratePercent != null ? ` (${formatRate(tax.ratePercent)}%)` : ""}</td>
-        <td style="padding: 8px 0; font-size: 13px;">$${tax.amount.toFixed(2)}</td>
-      </tr>`
-          : ""
-      }
-      ${
         processingCredit
           ? `
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Card processing on business statements</td>
         <td style="padding: 8px 0; font-size: 13px;">-$${processingCredit.amount.toFixed(2)} (${processingCredit.count} charge${processingCredit.count === 1 ? "" : "s"})</td>
+      </tr>`
+          : ""
+      }
+      ${
+        tax
+          ? `
+      <tr>
+        <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">${tax.label}${tax.ratePercent != null ? ` (${formatRate(tax.ratePercent)}%)` : ""}</td>
+        <td style="padding: 8px 0; font-size: 13px;">$${tax.amount.toFixed(2)}</td>
       </tr>`
           : ""
       }

@@ -630,7 +630,8 @@ export type Invoice = {
   account_booking_fee_count: number | null;
   // 0012_invoice_statement_card_credit.sql. Stripe's fee on business
   // statements charged by card this period, given back (capped at their
-  // booking fees). NOT in amount_due; subtracted in total_due. NULL = none.
+  // booking fees). PRE-TAX, already subtracted from amount_due; the tax in it
+  // is already off tax_amount. NULL = none.
   account_card_processing_credit: number | null;
   account_card_processing_count: number | null;
 };
@@ -795,7 +796,10 @@ async function computeInvoiceRows(
   // Stripe's fee on business statements charged by card this month, given back
   // (mgcj 20261201050000). A spoke without the function has none. A charge
   // whose fee isn't read yet would under-credit the company: refuse instead.
-  const credits = new Map<string, { amount: number; count: number }>();
+  // The booking fees are tax-inclusive, so the credit is too: `amount` is its
+  // pre-tax part (off Vellon's fee) and `tax` the GST/HST in it (off the tax
+  // line). No tax is charged on money that went to Stripe (mgcj 20261201060000).
+  const credits = new Map<string, { amount: number; tax: number; count: number }>();
   {
     const { data: cr, error: crErr } = await spokeSupabase(spoke)
       .rpc("ops_statement_card_credits", { p_from: start, p_to: next });
@@ -808,9 +812,13 @@ async function computeInvoiceRows(
           "so the card processing credit would be short. It is read on the next scheduled tick; try again in a few minutes.",
       };
     }
-    for (const r of (cr ?? []) as { company_id: string; statements: number; credit_total: number }[]) {
-      const amount = round2(Number(r.credit_total));
-      if (amount > 0) credits.set(r.company_id, { amount, count: Number(r.statements) });
+    for (const r of (cr ?? []) as {
+      company_id: string; statements: number; credit_total: number; credit_tax_total: number | null;
+    }[]) {
+      const total = round2(Number(r.credit_total));
+      if (!(total > 0)) continue;
+      const tax = round2(Number(r.credit_tax_total ?? 0));
+      credits.set(r.company_id, { amount: round2(total - tax), tax, count: Number(r.statements) });
     }
   }
 
@@ -860,7 +868,8 @@ async function computeInvoiceRows(
   if (!settingsRes.ok) return { ok: false, error: settingsRes.error };
   const anyTax =
     [...perCompany.values()].some((e) => e.cash.tax > 0 || e.card.tax > 0 || e.account.tax > 0) ||
-    returns.some((f) => f.tax > 0);
+    returns.some((f) => f.tax > 0) ||
+    [...credits.values()].some((c) => c.tax > 0);
   if (anyTax && !settingsRes.data.hstNumber && !opts.allowMissingHstNumber) {
     return {
       ok: false,
@@ -904,15 +913,20 @@ async function computeInvoiceRows(
       const bookingFee = round2(e.cash.bookingFee);
       const accountFee = round2(e.account.fee);
       const accountBookingFee = round2(e.account.bookingFee);
-      // Everything payable on this document, pre-tax: cash and account.
-      const fee = round2(round2(e.cash.fee) + bookingFee + accountFee + accountBookingFee);
-      // One payable tax line, covering cash and account alike.
-      const cashTax = round2(e.cash.tax + e.account.tax);
+      const credit = credits.get(companyId);
+      // Everything payable on this document, pre-tax: cash and account, less
+      // the card processing credit's pre-tax part (what went to Stripe was
+      // never Vellon's income).
+      const fee = round2(
+        round2(e.cash.fee) + bookingFee + accountFee + accountBookingFee - (credit?.amount ?? 0),
+      );
+      // One payable tax line, covering cash and account alike, less the tax
+      // inside the credit. Negative only on a credit-only month (a credit note).
+      const cashTax = round2(e.cash.tax + e.account.tax - (credit?.tax ?? 0));
       const cardTax = round2(e.card.tax);
       const ret = returnedBy.get(companyId);
-      const taxed = cashTax > 0 || cardTax > 0 || (ret?.tax ?? 0) > 0;
+      const taxed = cashTax !== 0 || (credit?.tax ?? 0) > 0 || cardTax > 0 || (ret?.tax ?? 0) > 0;
       const t = taxed ? taxByCompany.get(companyId) : undefined;
-      const credit = credits.get(companyId);
       return {
         project_slug: spoke.slug,
         company_id: companyId,
@@ -942,8 +956,8 @@ async function computeInvoiceRows(
         // the AMOUNT is what was actually charged either way.
         tax_label: taxed ? (t?.label ?? "Tax") : null,
         tax_rate_percent: taxed ? (t?.ratePercent ?? null) : null,
-        tax_amount: cashTax > 0 ? cashTax : null,
-        total_due: round2(fee + cashTax - (credit?.amount ?? 0)),
+        tax_amount: cashTax !== 0 ? cashTax : null,
+        total_due: round2(fee + cashTax),
         ride_count: e.cash.rides,
         card_fares_total: round2(e.card.fares),
         card_fee_total: round2(e.card.fee),
@@ -1154,6 +1168,7 @@ async function renderInvoicePdf(
         }
       : null;
   const cashTaxAmount = invoice.tax_amount != null ? Number(invoice.tax_amount) : 0;
+  // != 0, not > 0: a month with only a card processing credit is a credit note.
   const tax =
     taxMeta && cashTaxAmount > 0 ? { ...taxMeta, amount: cashTaxAmount } : null;
   const cardRides = invoice.card_ride_count ?? 0;
