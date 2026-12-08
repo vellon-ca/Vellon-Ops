@@ -81,6 +81,16 @@ export type InvoicePdfInput = {
       fee: number;
       tax: InvoiceTaxLine | null;
     } | null;
+    /**
+     * Vellon's flat fee on charged cancellations / no-shows this period (0014),
+     * collected by Stripe with each cancellation charge: stated with its tax,
+     * never payable. NULL / absent = none.
+     */
+    cancellations?: {
+      count: number;
+      fee: number;
+      tax: InvoiceTaxLine | null;
+    } | null;
   } | null;
   /**
    * Stripe's fee on business statements charged by card this period, given
@@ -178,7 +188,8 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
   // defect: it asserts a taxable supply the invoice never charged for. One
   // gate, so the two halves of that claim cannot disagree. (BN is not a tax
   // claim.) "Either section": a month of card rides only still charged tax.
-  const anyTax = input.tax ?? input.card?.tax ?? input.card?.returned?.tax ?? null;
+  const anyTax =
+    input.tax ?? input.card?.tax ?? input.card?.returned?.tax ?? input.card?.cancellations?.tax ?? null;
   // "GST/HST No." whatever the tax is called locally: CRA issues one number
   // for both, the same RT account in a GST-only province.
   const regNumber =
@@ -307,6 +318,24 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
     row(
       "Already paid — taken from your card payments",
       `-${money(input.card.fee + (input.card.tax?.amount ?? 0))}`,
+    );
+  }
+
+  // ── Cancellation fees: Vellon's flat fee, already paid, nets to 0 ─────
+  const cxl = input.card?.cancellations;
+  if (cxl && cxl.count > 0) {
+    y -= 26;
+    draw("CARD CANCELLATION AND NO-SHOW FEES", left + 6, y, { size: 9, color: gray });
+    y -= 18;
+    row(`Vellon cancellation fee (${cxl.count} charged)`, money(cxl.fee), true);
+    if (cxl.tax) {
+      y -= 18;
+      row(taxText(cxl.tax), money(cxl.tax.amount));
+    }
+    y -= 18;
+    row(
+      "Already paid — taken from the cancellation charges",
+      `-${money(cxl.fee + (cxl.tax?.amount ?? 0))}`,
     );
   }
 

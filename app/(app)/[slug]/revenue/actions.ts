@@ -79,9 +79,65 @@ type RevRow = {
   booking_fee_rides: number;
 };
 
+// One row of ops_fee_breakdown (mgcj 20261208080000): company × month ×
+// service type. Trip money is ops_revenue's, broken down (fee_total =
+// ops_revenue's fee_total + booking_fee_total); charged cancellations are NOT in
+// ops_revenue. Fee returns bucket by return month, as fetchFeeReturns does.
+// Demo rides (rides.is_demo) are in neither.
+type FeeBreakdownRow = {
+  company_id: string;
+  company_name: string;
+  month: string;
+  service_type: "ride" | "delivery";
+  trips: number;
+  fares_total: number;
+  fee_total: number;
+  percent_fee: number;
+  flat_fee: number; // booking fee (rides) / courier fee incl. Priority (deliveries)
+  priority_fee: number;
+  priority_trips: number;
+  returned: number;
+  kept: number;
+  cancels: number;
+  cancel_fee: number; // Vellon's flat fee on charged cancellations, pre-tax
+  cancel_fee_tax: number;
+  cancel_company_fee: number;
+  fee_returns: number;
+  fee_returned: number; // pre-tax
+  fee_tax_returned: number;
+};
+
+export type ServiceType = "ride" | "delivery";
+
+export type ServiceFees = {
+  trips: number;
+  percentFee: number;
+  flatFee: number; // booking fee on rides; courier fee + Priority on deliveries
+  priorityFee: number;
+  priorityTrips: number;
+  returned: number; // deliveries sent back to the sender
+  kept: number; // returns left with the company
+  cancels: number;
+  cancelFee: number;
+  feeReturned: number;
+  // percentFee + flatFee + cancelFee − feeReturned. Old-path refund losses
+  // (ops_revenue refund_total) are not split by type and are not in here.
+  total: number;
+};
+
 export type RevenueSummary = {
   from: string;
   to: string;
+  // Rides / deliveries split (mgcj 20261208080000). null = the spoke doesn't
+  // have the report yet; cancellation fees are then missing from the totals.
+  byService: Record<ServiceType, ServiceFees> | null;
+  byCompanyService: {
+    companyId: string;
+    companyName: string;
+    ride: number;
+    delivery: number;
+    deliveries: number;
+  }[];
   totals: {
     fares: number;
     fee: number; // NET of refunds
@@ -94,6 +150,10 @@ export type RevenueSummary = {
     // Vellon's fee handed back to companies (fee only, no tax), by date of
     // return. Also netted out of fee/cardFee above; its tax out of the tax below.
     feeReturned: number;
+    // Vellon's flat fee on charged cancellations / no-shows (card, pre-tax).
+    // In fee and cardFee above; its tax in feeTax / cardFeeTax.
+    cancelFee: number;
+    cancels: number;
     rides: number;
     // GST/HST charged on the fee. Owed to the CRA, never revenue, so it is in
     // none of the fee figures above. Card tax is already in hand (it rode in on
@@ -169,8 +229,16 @@ async function fetchFeeReturns(
       "company_id, application_fee_returned_at, application_fee_returned_cents, application_fee_tax_returned_cents, companies(name)",
     )
     .gte("application_fee_returned_at", fromISO)
-    .lt("application_fee_returned_at", toISO);
+    .lt("application_fee_returned_at", toISO)
+    // Demo rides (pitch companies in demo mode) are never Vellon's money.
+    .eq("is_demo", false);
   if (error) {
+    // Without is_demo the spoke predates mgcj 20261208070000. Say so rather
+    // than answer "no returns" (the old 42703 fallback would hide them all).
+    if (/is_demo/.test(error.message))
+      throw new Error(
+        "Revenue needs mgcj migration 20261208070000_ride_is_demo.sql on this spoke.",
+      );
     if (error.code === "42703" || isMissingSchema(error)) return [];
     throw new Error(error.message);
   }
@@ -191,6 +259,44 @@ async function fetchFeeReturns(
     out.set(key, e);
   }
   return [...out.values()];
+}
+
+async function fetchFeeBreakdown(
+  spoke: Spoke,
+  fromISO: string,
+  toISO: string,
+): Promise<FeeBreakdownRow[] | null> {
+  const { data, error } = await spokeSupabase(spoke).rpc("ops_fee_breakdown", {
+    p_from: fromISO,
+    p_to: toISO,
+  });
+  if (error) {
+    if (isMissingSchema(error)) return null;
+    throw new Error(error.message);
+  }
+  const num = (v: unknown) => Number(v ?? 0);
+  return (data ?? []).map((r: Record<string, unknown>) => ({
+    company_id: String(r.company_id),
+    company_name: String(r.company_name),
+    month: String(r.month),
+    service_type: r.service_type === "delivery" ? "delivery" : "ride",
+    trips: num(r.trips),
+    fares_total: num(r.fares_total),
+    fee_total: num(r.fee_total),
+    percent_fee: num(r.percent_fee),
+    flat_fee: num(r.flat_fee),
+    priority_fee: num(r.priority_fee),
+    priority_trips: num(r.priority_trips),
+    returned: num(r.returned),
+    kept: num(r.kept),
+    cancels: num(r.cancels),
+    cancel_fee: num(r.cancel_fee),
+    cancel_fee_tax: num(r.cancel_fee_tax),
+    cancel_company_fee: num(r.cancel_company_fee),
+    fee_returns: num(r.fee_returns),
+    fee_returned: num(r.fee_returned),
+    fee_tax_returned: num(r.fee_tax_returned),
+  }));
 }
 
 // Contiguous list of UTC month-firsts ('YYYY-MM-01') in [fromISO, toISO). Used
@@ -238,6 +344,7 @@ export async function getRevenue(
     const totals = {
       fares: 0, fee: 0, cardFee: 0, cashFee: 0, accountFee: 0, refunds: 0, rides: 0,
       feeTax: 0, cardFeeTax: 0, cashFeeTax: 0, feeReturned: 0,
+      cancelFee: 0, cancels: 0,
     };
     const companies = new Map<string, RevenueSummary["byCompany"][number]>();
     const months = new Map<string, RevenueSummary["byMonth"][number]>();
@@ -324,12 +431,91 @@ export async function getRevenue(
       months.set(f.month, mo);
     }
 
+    // Charged cancellation fees: card, Vellon's flat fee, in the company's
+    // month of the cancellation. Not in ops_revenue, so added here.
+    const breakdown = await fetchFeeBreakdown(spoke, input.fromISO, input.toISO);
+    const emptyService = (): ServiceFees => ({
+      trips: 0, percentFee: 0, flatFee: 0, priorityFee: 0, priorityTrips: 0,
+      returned: 0, kept: 0, cancels: 0, cancelFee: 0, feeReturned: 0, total: 0,
+    });
+    const byService: Record<ServiceType, ServiceFees> = {
+      ride: emptyService(),
+      delivery: emptyService(),
+    };
+    const companyService = new Map<string, RevenueSummary["byCompanyService"][number]>();
+    for (const b of breakdown ?? []) {
+      if (b.cancel_fee !== 0 || b.cancel_fee_tax !== 0) {
+        totals.fee += b.cancel_fee;
+        totals.cardFee += b.cancel_fee;
+        totals.cancelFee += b.cancel_fee;
+        totals.feeTax += b.cancel_fee_tax;
+        totals.cardFeeTax += b.cancel_fee_tax;
+        const c =
+          companies.get(b.company_id) ??
+          {
+            companyId: b.company_id,
+            companyName: b.company_name,
+            cardFee: 0,
+            cashFee: 0,
+            totalFee: 0,
+            rides: 0,
+            fares: 0,
+          };
+        c.totalFee += b.cancel_fee;
+        c.cardFee += b.cancel_fee;
+        companies.set(b.company_id, c);
+        const mo =
+          months.get(b.month) ??
+          { month: b.month, cardFee: 0, cashFee: 0, totalFee: 0 };
+        mo.totalFee += b.cancel_fee;
+        mo.cardFee += b.cancel_fee;
+        months.set(b.month, mo);
+      }
+      totals.cancels += b.cancels;
+
+      const sv = byService[b.service_type];
+      sv.trips += b.trips;
+      sv.percentFee += b.percent_fee;
+      sv.flatFee += b.flat_fee;
+      sv.priorityFee += b.priority_fee;
+      sv.priorityTrips += b.priority_trips;
+      sv.returned += b.returned;
+      sv.kept += b.kept;
+      sv.cancels += b.cancels;
+      sv.cancelFee += b.cancel_fee;
+      sv.feeReturned += b.fee_returned;
+      const net = b.fee_total + b.cancel_fee - b.fee_returned;
+      sv.total += net;
+
+      const cs =
+        companyService.get(b.company_id) ??
+        { companyId: b.company_id, companyName: b.company_name, ride: 0, delivery: 0, deliveries: 0 };
+      cs[b.service_type] += net;
+      if (b.service_type === "delivery") cs.deliveries += b.trips;
+      companyService.set(b.company_id, cs);
+    }
+
     const fix = (n: number) => round2(n);
+    const fixService = (v: ServiceFees): ServiceFees => ({
+      ...v,
+      percentFee: fix(v.percentFee),
+      flatFee: fix(v.flatFee),
+      priorityFee: fix(v.priorityFee),
+      cancelFee: fix(v.cancelFee),
+      feeReturned: fix(v.feeReturned),
+      total: fix(v.total),
+    });
     return {
       ok: true,
       data: {
         from: input.fromISO,
         to: input.toISO,
+        byService: breakdown
+          ? { ride: fixService(byService.ride), delivery: fixService(byService.delivery) }
+          : null,
+        byCompanyService: [...companyService.values()]
+          .map((c) => ({ ...c, ride: fix(c.ride), delivery: fix(c.delivery) }))
+          .sort((a, b) => b.ride + b.delivery - (a.ride + a.delivery)),
         totals: {
           fares: fix(totals.fares),
           fee: fix(totals.fee),
@@ -338,6 +524,8 @@ export async function getRevenue(
           accountFee: fix(totals.accountFee),
           refunds: fix(totals.refunds),
           feeReturned: fix(totals.feeReturned),
+          cancelFee: fix(totals.cancelFee),
+          cancels: totals.cancels,
           rides: totals.rides,
           feeTax: fix(totals.feeTax),
           cardFeeTax: fix(totals.cardFeeTax),
@@ -616,6 +804,12 @@ export type Invoice = {
   card_fee_returned: number | null;
   card_tax_returned: number | null;
   card_fee_return_count: number | null;
+  // 0014_invoice_card_cancellation_fees.sql. Vellon's flat fee on charged
+  // cancellations / no-shows (card), pre-tax, already collected — stated,
+  // never payable. NULL = none (and every older row).
+  card_cancel_fee_total: number | null;
+  card_cancel_fee_tax: number | null;
+  card_cancel_count: number | null;
   // 0010_invoice_booking_fee.sql. Passenger booking fees on cash rides,
   // pre-tax, INCLUDED in amount_due. NULL = none (and every older row).
   cash_booking_fee_total: number | null;
@@ -832,9 +1026,29 @@ async function computeInvoiceRows(
     return { ok: false, error: (e as Error).message };
   }
   const returnedBy = new Map(returns.map((f) => [f.companyId, f]));
+
+  // Charged cancellation fees in the month (mgcj ops_fee_breakdown, company's
+  // month of the cancellation). A spoke without the report has none to show.
+  let breakdown: FeeBreakdownRow[] | null;
+  try {
+    breakdown = await fetchFeeBreakdown(spoke, start, next);
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
+  }
+  const cancelsBy = new Map<string, { name: string; fee: number; tax: number; count: number }>();
+  for (const b of breakdown ?? []) {
+    if (b.cancels <= 0 || b.month !== first) continue;
+    const c = cancelsBy.get(b.company_id) ?? { name: b.company_name, fee: 0, tax: 0, count: 0 };
+    c.fee += b.cancel_fee;
+    c.tax += b.cancel_fee_tax;
+    c.count += b.cancels;
+    cancelsBy.set(b.company_id, c);
+  }
+
   const unseen = [...new Set([
     ...returns.map((f) => f.companyId),
     ...credits.keys(),
+    ...cancelsBy.keys(),
   ])].filter((id) => !perCompany.has(id));
   if (unseen.length > 0) {
     const { data: cs, error: cErr } = await spokeSupabase(spoke)
@@ -844,7 +1058,7 @@ async function computeInvoiceRows(
     if (cErr) return { ok: false, error: cErr.message };
     for (const c of cs ?? []) {
       perCompany.set(c.id, {
-        name: c.name ?? returnedBy.get(c.id)?.companyName ?? "Unknown company",
+        name: c.name ?? returnedBy.get(c.id)?.companyName ?? cancelsBy.get(c.id)?.name ?? "Unknown company",
         feePct: Number(c.platform_fee_percent ?? 0),
         cash: emptySide(),
         card: emptySide(),
@@ -869,7 +1083,8 @@ async function computeInvoiceRows(
   const anyTax =
     [...perCompany.values()].some((e) => e.cash.tax > 0 || e.card.tax > 0 || e.account.tax > 0) ||
     returns.some((f) => f.tax > 0) ||
-    [...credits.values()].some((c) => c.tax > 0);
+    [...credits.values()].some((c) => c.tax > 0) ||
+    [...cancelsBy.values()].some((c) => c.tax > 0);
   if (anyTax && !settingsRes.data.hstNumber && !opts.allowMissingHstNumber) {
     return {
       ok: false,
@@ -907,7 +1122,7 @@ async function computeInvoiceRows(
     .filter(
       ([companyId, e]) =>
         e.cash.fares > 0 || e.card.fares > 0 || e.account.fares > 0 || returnedBy.has(companyId)
-        || credits.has(companyId),
+        || credits.has(companyId) || cancelsBy.has(companyId),
     )
     .map(([companyId, e]) => {
       const bookingFee = round2(e.cash.bookingFee);
@@ -925,7 +1140,9 @@ async function computeInvoiceRows(
       const cashTax = round2(e.cash.tax + e.account.tax - (credit?.tax ?? 0));
       const cardTax = round2(e.card.tax);
       const ret = returnedBy.get(companyId);
-      const taxed = cashTax !== 0 || (credit?.tax ?? 0) > 0 || cardTax > 0 || (ret?.tax ?? 0) > 0;
+      const cxl = cancelsBy.get(companyId);
+      const taxed =
+        cashTax !== 0 || (credit?.tax ?? 0) > 0 || cardTax > 0 || (ret?.tax ?? 0) > 0 || (cxl?.tax ?? 0) > 0;
       const t = taxed ? taxByCompany.get(companyId) : undefined;
       return {
         project_slug: spoke.slug,
@@ -966,6 +1183,9 @@ async function computeInvoiceRows(
         card_fee_returned: ret ? round2(ret.fee) : null,
         card_tax_returned: ret && ret.tax > 0 ? round2(ret.tax) : null,
         card_fee_return_count: ret ? ret.count : null,
+        card_cancel_fee_total: cxl ? round2(cxl.fee) : null,
+        card_cancel_fee_tax: cxl && cxl.tax > 0 ? round2(cxl.tax) : null,
+        card_cancel_count: cxl ? cxl.count : null,
         invoice_number: invoiceNumber(companyId),
       };
     });
@@ -1046,7 +1266,7 @@ async function buildAndStoreInvoicePdf(
   const { data: invoice, error: invErr } = await supabaseAdmin
     .from("invoices")
     .select(
-      "id, company_id, company_name, period_month, cash_fares_total, fee_percent, ride_count, amount_due, invoice_number, tax_label, tax_rate_percent, tax_amount, total_due, card_fares_total, card_fee_total, card_tax_amount, card_ride_count, card_fee_returned, card_tax_returned, card_fee_return_count, cash_booking_fee_total, cash_booking_fee_count, account_fares_total, account_ride_count, account_fee_total, account_booking_fee_total, account_booking_fee_count, account_card_processing_credit, account_card_processing_count",
+      "id, company_id, company_name, period_month, cash_fares_total, fee_percent, ride_count, amount_due, invoice_number, tax_label, tax_rate_percent, tax_amount, total_due, card_fares_total, card_fee_total, card_tax_amount, card_ride_count, card_fee_returned, card_tax_returned, card_fee_return_count, card_cancel_fee_total, card_cancel_fee_tax, card_cancel_count, cash_booking_fee_total, cash_booking_fee_count, account_fares_total, account_ride_count, account_fee_total, account_booking_fee_total, account_booking_fee_count, account_card_processing_credit, account_card_processing_count",
     )
     .eq("id", invoiceId)
     .maybeSingle();
@@ -1102,6 +1322,9 @@ type InvoicePdfRow = Pick<
   | "card_fee_returned"
   | "card_tax_returned"
   | "card_fee_return_count"
+  | "card_cancel_fee_total"
+  | "card_cancel_fee_tax"
+  | "card_cancel_count"
   | "cash_booking_fee_total"
   | "cash_booking_fee_count"
   | "account_fares_total"
@@ -1173,8 +1396,9 @@ async function renderInvoicePdf(
     taxMeta && cashTaxAmount > 0 ? { ...taxMeta, amount: cashTaxAmount } : null;
   const cardRides = invoice.card_ride_count ?? 0;
   const returnCount = invoice.card_fee_return_count ?? 0;
+  const cancelCount = invoice.card_cancel_count ?? 0;
   const card =
-    cardRides > 0 || returnCount > 0
+    cardRides > 0 || returnCount > 0 || cancelCount > 0
       ? {
           faresTotal: Number(invoice.card_fares_total ?? 0),
           rideCount: cardRides,
@@ -1191,6 +1415,17 @@ async function renderInvoicePdf(
                   tax:
                     taxMeta && invoice.card_tax_returned != null && Number(invoice.card_tax_returned) > 0
                       ? { ...taxMeta, amount: Number(invoice.card_tax_returned) }
+                      : null,
+                }
+              : null,
+          cancellations:
+            cancelCount > 0
+              ? {
+                  count: cancelCount,
+                  fee: Number(invoice.card_cancel_fee_total ?? 0),
+                  tax:
+                    taxMeta && invoice.card_cancel_fee_tax != null && Number(invoice.card_cancel_fee_tax) > 0
+                      ? { ...taxMeta, amount: Number(invoice.card_cancel_fee_tax) }
                       : null,
                 }
               : null,

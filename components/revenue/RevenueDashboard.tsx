@@ -18,6 +18,7 @@ import {
   refundRide,
   returnVellonFee,
   type RevenueSummary,
+  type ServiceFees,
   type Invoice,
   type DisputeCosts,
   type StrandedSettlements,
@@ -160,7 +161,16 @@ export function RevenueDashboard({ slug }: { slug: string }) {
               label="Platform fees"
               value={cad(rev.totals.fee)}
               accent
-              sub={rev.totals.refunds > 0 ? `net of ${cad(rev.totals.refunds)} refunded` : undefined}
+              sub={
+                [
+                  rev.totals.cancelFee !== 0
+                    ? `incl. ${cad(rev.totals.cancelFee)} cancellation fees`
+                    : null,
+                  rev.totals.refunds > 0 ? `net of ${cad(rev.totals.refunds)} refunded` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || undefined
+              }
             />
             <Tile
               label="Card fees"
@@ -244,6 +254,8 @@ export function RevenueDashboard({ slug }: { slug: string }) {
               </table>
             </div>
           </section>
+
+          <ServiceSplitSection rev={rev} />
 
           <SettlementSection
           slug={slug}
@@ -848,6 +860,112 @@ function Tile({
       </p>
       {sub && <p className="mt-1 text-xs text-zinc-600">{sub}</p>}
     </div>
+  );
+}
+
+// ── Rides / Deliveries ──────────────────────────────────────────────
+// Vellon's fees split by service type (mgcj ops_fee_breakdown). Trip fees are
+// the same money as the tiles above, broken down; cancellation fees are card,
+// Vellon's flat fee only. Old-path refund losses aren't split by type, so the
+// two totals can sit below the headline by exactly that amount.
+function ServiceSplitSection({ rev }: { rev: RevenueSummary }) {
+  if (!rev.byService) {
+    return (
+      <section>
+        <h2 className="text-sm font-semibold text-zinc-300">Rides / Deliveries</h2>
+        <p className="mt-3 rounded-md border border-amber-900/50 bg-amber-950/30 px-3 py-2 text-sm text-amber-300">
+          This project doesn&apos;t have the fee report yet (mgcj migration
+          20261208080000_ops_fee_breakdown.sql). Cancellation fees are missing from the totals above.
+        </p>
+      </section>
+    );
+  }
+  const { ride, delivery } = rev.byService;
+  const rows: { label: string; key: keyof ServiceFees; money?: boolean; note?: string }[] = [
+    { label: "Trips", key: "trips" },
+    { label: "% fee", key: "percentFee", money: true },
+    { label: "Booking / courier fee", key: "flatFee", money: true, note: "deliveries include Priority" },
+    { label: "of which Priority", key: "priorityFee", money: true },
+    { label: "Cancellation fees", key: "cancelFee", money: true },
+    { label: "Fees returned", key: "feeReturned", money: true },
+  ];
+  const fmt = (v: number, money?: boolean) => (money ? cad(v) : v.toLocaleString());
+  const deliveryCompanies = rev.byCompanyService.filter((c) => c.delivery !== 0 || c.deliveries > 0);
+  return (
+    <section>
+      <h2 className="text-sm font-semibold text-zinc-300">Rides / Deliveries</h2>
+      <div className="mt-3 overflow-x-auto rounded-xl border border-zinc-800">
+        <table className="w-full min-w-[520px] text-left text-sm">
+          <thead>
+            <tr className="border-b border-zinc-800 text-xs uppercase tracking-wide text-zinc-500">
+              <th className="px-4 py-2.5 font-medium"></th>
+              <th className="px-4 py-2.5 text-right font-medium">Rides</th>
+              <th className="px-4 py-2.5 text-right font-medium">Deliveries</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.key} className="border-b border-zinc-900">
+                <td className="px-4 py-2 text-zinc-400">
+                  {r.label}
+                  {r.note && <span className="ml-1.5 text-xs text-zinc-600">({r.note})</span>}
+                </td>
+                <td className="px-4 py-2 text-right text-zinc-400">
+                  {r.key === "priorityFee" ? "—" : fmt(ride[r.key], r.money)}
+                </td>
+                <td className="px-4 py-2 text-right text-zinc-400">
+                  {fmt(delivery[r.key], r.money)}
+                  {r.key === "priorityFee" && delivery.priorityTrips > 0 && (
+                    <span className="ml-1.5 text-xs text-zinc-600">({delivery.priorityTrips})</span>
+                  )}
+                </td>
+              </tr>
+            ))}
+            <tr className="border-b border-zinc-900">
+              <td className="px-4 py-2 text-zinc-400">Returned to sender · left with company</td>
+              <td className="px-4 py-2 text-right text-zinc-600">—</td>
+              <td className="px-4 py-2 text-right text-zinc-400">
+                {delivery.returned} · {delivery.kept}
+              </td>
+            </tr>
+            <tr>
+              <td className="px-4 py-2.5 font-medium text-zinc-200">Total fees</td>
+              <td className="px-4 py-2.5 text-right font-medium text-zinc-100">{cad(ride.total)}</td>
+              <td className="px-4 py-2.5 text-right font-medium text-zinc-100">{cad(delivery.total)}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      {deliveryCompanies.length > 0 && (
+        <div className="mt-3 overflow-x-auto rounded-xl border border-zinc-800">
+          <table className="w-full min-w-[520px] text-left text-sm">
+            <thead>
+              <tr className="border-b border-zinc-800 text-xs uppercase tracking-wide text-zinc-500">
+                <th className="px-4 py-2.5 font-medium">Company</th>
+                <th className="px-4 py-2.5 text-right font-medium">Ride fees</th>
+                <th className="px-4 py-2.5 text-right font-medium">Delivery fees</th>
+                <th className="px-4 py-2.5 text-right font-medium">Deliveries</th>
+              </tr>
+            </thead>
+            <tbody>
+              {deliveryCompanies.map((c) => (
+                <tr key={c.companyId} className="border-b border-zinc-900 last:border-0">
+                  <td className="px-4 py-2.5 text-zinc-200">{c.companyName}</td>
+                  <td className="px-4 py-2.5 text-right text-zinc-400">{cad(c.ride)}</td>
+                  <td className="px-4 py-2.5 text-right text-zinc-400">{cad(c.delivery)}</td>
+                  <td className="px-4 py-2.5 text-right text-zinc-500">{c.deliveries}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {rev.totals.refunds > 0 && (
+        <p className="mt-2 text-xs text-zinc-600">
+          {cad(rev.totals.refunds)} of older refund losses isn&apos;t split by type and is only in the headline.
+        </p>
+      )}
+    </section>
   );
 }
 
