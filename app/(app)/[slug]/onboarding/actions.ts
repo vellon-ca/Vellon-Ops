@@ -695,6 +695,10 @@ export type CompanyDetail = CompanyRow & {
   taxLabel: string;
   /** IANA zone; one of COMPANY_TIMEZONES. */
   timezone: string;
+  /** Vellon-only flat fees (mgcj 20261206030000 / 20261207050000), pre-tax. */
+  courierVellonFee: number;
+  courierPriorityFee: number;
+  cancelVellonFee: number;
 };
 
 export async function getCompanyForEdit(
@@ -708,7 +712,7 @@ export async function getCompanyForEdit(
   const { data: company, error } = await mgcj
     .from("companies")
     .select(
-      "id, name, slug, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone, stripe_direct_account_id, stripe_direct_card_status",
+      "id, name, slug, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone, stripe_direct_account_id, stripe_direct_card_status, courier_vellon_fee, courier_priority_fee, cancel_vellon_fee",
     )
     .eq("id", companyId)
     .maybeSingle();
@@ -756,6 +760,9 @@ export async function getCompanyForEdit(
       taxRatePercent: Number(company.tax_rate_percent),
       taxLabel: (company.tax_label as string | null) || "HST",
       timezone: company.timezone as string,
+      courierVellonFee: Number(company.courier_vellon_fee),
+      courierPriorityFee: Number(company.courier_priority_fee),
+      cancelVellonFee: Number(company.cancel_vellon_fee),
     },
   };
 }
@@ -776,6 +783,9 @@ export async function updateCompany(
   taxRatePercent: number;
   taxLabel: string;
   timezone: string;
+  courierVellonFee: number;
+  courierPriorityFee: number;
+  cancelVellonFee: number;
   },
 ): Promise<ActionResult<{ companyId: string }>> {
   const owner = await requirePlatformOwner();
@@ -786,6 +796,16 @@ export async function updateCompany(
     return { ok: false, error: "Platform fee must be between 0 and 100%." };
   if (input.baseFare < 0 || input.ratePerKm < 0)
     return { ok: false, error: "Fare values can't be negative." };
+
+  // Vellon's flat fees: numeric(6,2) >= 0 on the spoke; 100 is a typo guard.
+  for (const [feeName, v] of [
+    ["Courier fee", input.courierVellonFee],
+    ["Priority fee", input.courierPriorityFee],
+    ["Cancellation fee", input.cancelVellonFee],
+  ] as const) {
+    if (!Number.isFinite(v) || v < 0 || v > 100)
+      return { ok: false, error: `${feeName} must be between $0 and $100.` };
+  }
 
   // Each mirrors a database constraint, so the worst case is a 23514/23505 we
   // would otherwise surface as a raw Postgres string.
@@ -814,7 +834,7 @@ export async function updateCompany(
   const { data: before } = await mgcj
     .from("companies")
     .select(
-      "name, slug, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone",
+      "name, slug, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone, courier_vellon_fee, courier_priority_fee, cancel_vellon_fee",
     )
     .eq("id", input.companyId)
     .maybeSingle();
@@ -832,6 +852,11 @@ export async function updateCompany(
     tax_rate_percent: input.taxRatePercent,
     tax_label: taxLabel,
     timezone: input.timezone,
+    // Stamped on each ride at booking (courier, Priority) or read when a fee is
+    // charged (cancellation): an edit never reprices a booked trip.
+    courier_vellon_fee: Math.round(input.courierVellonFee * 100) / 100,
+    courier_priority_fee: Math.round(input.courierPriorityFee * 100) / 100,
+    cancel_vellon_fee: Math.round(input.cancelVellonFee * 100) / 100,
   };
 
   // Note what this does NOT do: renaming a company does not re-derive its slug or

@@ -78,6 +78,9 @@ export function EditCompanyModal({
         taxRatePercent: Number(f.get("taxRate")),
         taxLabel,
         timezone: String(f.get("timezone") || ""),
+        courierVellonFee: Number(f.get("courierFee")),
+        courierPriorityFee: Number(f.get("priorityFee")),
+        cancelVellonFee: Number(f.get("cancelFee")),
       });
       if (!res.ok) return setError(res.error);
       onSaved();
@@ -157,6 +160,54 @@ export function EditCompanyModal({
                 />
               </div>
             </div>
+            <fieldset className="space-y-1.5">
+              <legend className={label}>Vellon fees ($, before tax)</legend>
+              <div className="grid grid-cols-3 gap-3">
+                <div className="space-y-1">
+                  <span className="block text-xs text-zinc-500">Courier fee</span>
+                  <input
+                    name="courierFee"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    max="100"
+                    required
+                    defaultValue={company.courierVellonFee}
+                    className={input}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <span className="block text-xs text-zinc-500">Priority fee</span>
+                  <input
+                    name="priorityFee"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    max="100"
+                    required
+                    defaultValue={company.courierPriorityFee}
+                    className={input}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <span className="block text-xs text-zinc-500">Cancellation fee</span>
+                  <input
+                    name="cancelFee"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    max="100"
+                    required
+                    defaultValue={company.cancelVellonFee}
+                    className={input}
+                  />
+                </div>
+              </div>
+              <p className="text-xs text-zinc-600">
+                Courier and Priority fees apply to deliveries booked from now on; the cancellation
+                fee to fees charged from now on. Booked trips keep their price.
+              </p>
+            </fieldset>
             <div className="space-y-1.5">
               <label className={label}>Time zone</label>
               <select
