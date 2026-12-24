@@ -3,19 +3,9 @@
 import { useCallback, useEffect, useState, useTransition } from "react";
 import Link from "next/link";
 import { getOverview, type Overview } from "@/app/(app)/[slug]/overview/actions";
+import { formatMoney } from "@/lib/money";
 
-const cad = (n: number) =>
-  new Intl.NumberFormat("en-CA", {
-    style: "currency",
-    currency: "CAD",
-    maximumFractionDigits: 0,
-  }).format(n);
-const cad2 = (n: number) =>
-  new Intl.NumberFormat("en-CA", {
-    style: "currency",
-    currency: "CAD",
-    maximumFractionDigits: 2,
-  }).format(n);
+const cad = (n: number) => formatMoney(n, "CAD", 0);
 
 const tile =
   "block rounded-xl border border-zinc-800 bg-zinc-900/40 p-5 transition-colors hover:border-zinc-700 hover:bg-zinc-900/70";
@@ -144,7 +134,9 @@ export function OverviewDashboard({ slug }: { slug: string }) {
                 {ov.revenue.available && <Sparkline points={ov.revenue.spark.map((s) => s.fee)} />}
               </div>
               <p className="mt-2 text-3xl font-semibold text-accent">
-                {ov.revenue.available ? cad2(ov.revenue.mtdFee) : "—"}
+                {ov.revenue.available
+                  ? (ov.revenue.converted ? "≈ " : "") + formatMoney(ov.revenue.mtdFee, "CAD")
+                  : "—"}
               </p>
               <p className="mt-1 text-xs text-zinc-500">
                 {ov.revenue.available ? (
@@ -165,6 +157,12 @@ export function OverviewDashboard({ slug }: { slug: string }) {
                   <span className="text-amber-400">migrations not applied</span>
                 )}
               </p>
+              {ov.revenue.perCurrency.length > 0 && (
+                <p className="mt-1 text-xs text-zinc-500">
+                  {ov.revenue.converted ? "In CAD, from " : "CAD only. By currency: "}
+                  {ov.revenue.perCurrency.map((c) => formatMoney(c.fee, c.currency)).join(" + ")}
+                </p>
+              )}
             </Link>
 
             {/* Ops health */}
@@ -249,7 +247,7 @@ export function OverviewDashboard({ slug }: { slug: string }) {
                           )}
                         </td>
                         <td className="px-4 py-2.5 text-right font-medium text-zinc-100">
-                          {ov.revenue.available ? cad2(c.mtdFee) : "—"}
+                          {ov.revenue.available ? formatMoney(c.mtdFee, c.currency) : "—"}
                         </td>
                         <td className="px-4 py-2.5 text-right text-zinc-500">
                           {ov.revenue.available ? c.mtdRides : "—"}

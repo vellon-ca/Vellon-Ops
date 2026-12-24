@@ -1,10 +1,13 @@
 import "server-only";
+import { documentMoney } from "@/lib/money";
 
 // Email body for the cash-invoice send — same visual language as mgcj-app's
 // ride-receipt email (centered container, boxed total, muted detail table),
 // so anything a company receives from Vellon looks like it's from one system.
 
 export function buildInvoiceEmailHtml(params: {
+  /** ISO 4217; every amount below is in it. */
+  currency: string;
   companyName: string;
   invoiceNumber: string;
   periodLabel: string;
@@ -32,6 +35,7 @@ export function buildInvoiceEmailHtml(params: {
   mailingAddress: string | null;
 }): string {
   const {
+    currency,
     companyName,
     invoiceNumber,
     periodLabel,
@@ -47,6 +51,7 @@ export function buildInvoiceEmailHtml(params: {
     paymentInstructions,
     mailingAddress,
   } = params;
+  const money = documentMoney(currency);
   const year = new Date().getFullYear();
   const rides = (n: number) => `${n} ride${n === 1 ? "" : "s"}`;
   const accountTotal = account ? account.fee + (account.bookingFees?.amount ?? 0) : 0;
@@ -64,8 +69,8 @@ export function buildInvoiceEmailHtml(params: {
     </p>
 
     <div style="background: #f7f7f7; border-radius: 12px; padding: 20px; margin-bottom: 16px;">
-      <p style="margin: 0 0 4px; font-size: 13px; color: #6B7280;">Amount due</p>
-      <p style="margin: 0; font-size: 32px; font-weight: 700; color: #1a1a1a;">$${totalDue.toFixed(2)}</p>
+      <p style="margin: 0 0 4px; font-size: 13px; color: #6B7280;">Amount due${currency === "CAD" ? "" : ` (${currency})`}</p>
+      <p style="margin: 0; font-size: 32px; font-weight: 700; color: #1a1a1a;">${money(totalDue)}</p>
       <p style="margin: 4px 0 0; font-size: 13px; color: #6B7280;">Invoice ${invoiceNumber}</p>
     </div>
 
@@ -76,18 +81,18 @@ export function buildInvoiceEmailHtml(params: {
       </tr>
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Cash fares total</td>
-        <td style="padding: 8px 0; font-size: 13px;">$${cashFaresTotal.toFixed(2)} (${rideCount} ride${rideCount === 1 ? "" : "s"})</td>
+        <td style="padding: 8px 0; font-size: 13px;">${money(cashFaresTotal)} (${rideCount} ride${rideCount === 1 ? "" : "s"})</td>
       </tr>
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Platform fee</td>
-        <td style="padding: 8px 0; font-size: 13px;">${feePercent}% — $${(amountDue + (processingCredit?.amount ?? 0) - (bookingFees?.amount ?? 0) - accountTotal).toFixed(2)}</td>
+        <td style="padding: 8px 0; font-size: 13px;">${feePercent}% — ${money(amountDue + (processingCredit?.amount ?? 0) - (bookingFees?.amount ?? 0) - accountTotal)}</td>
       </tr>
       ${
         bookingFees
           ? `
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Booking fees</td>
-        <td style="padding: 8px 0; font-size: 13px;">$${bookingFees.amount.toFixed(2)} (${bookingFees.rideCount} ride${bookingFees.rideCount === 1 ? "" : "s"})</td>
+        <td style="padding: 8px 0; font-size: 13px;">${money(bookingFees.amount)} (${bookingFees.rideCount} ride${bookingFees.rideCount === 1 ? "" : "s"})</td>
       </tr>`
           : ""
       }
@@ -96,17 +101,17 @@ export function buildInvoiceEmailHtml(params: {
           ? `
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Account rides total</td>
-        <td style="padding: 8px 0; font-size: 13px;">$${account.faresTotal.toFixed(2)} (${rides(account.rideCount)})</td>
+        <td style="padding: 8px 0; font-size: 13px;">${money(account.faresTotal)} (${rides(account.rideCount)})</td>
       </tr>
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Platform fee, account rides</td>
-        <td style="padding: 8px 0; font-size: 13px;">$${account.fee.toFixed(2)}</td>
+        <td style="padding: 8px 0; font-size: 13px;">${money(account.fee)}</td>
       </tr>${
         account.bookingFees
           ? `
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Booking fees, account rides</td>
-        <td style="padding: 8px 0; font-size: 13px;">$${account.bookingFees.amount.toFixed(2)} (${rides(account.bookingFees.rideCount)})</td>
+        <td style="padding: 8px 0; font-size: 13px;">${money(account.bookingFees.amount)} (${rides(account.bookingFees.rideCount)})</td>
       </tr>`
           : ""
       }`
@@ -117,7 +122,7 @@ export function buildInvoiceEmailHtml(params: {
           ? `
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Card processing on business statements</td>
-        <td style="padding: 8px 0; font-size: 13px;">-$${processingCredit.amount.toFixed(2)} (${processingCredit.count} charge${processingCredit.count === 1 ? "" : "s"})</td>
+        <td style="padding: 8px 0; font-size: 13px;">-${money(processingCredit.amount)} (${processingCredit.count} charge${processingCredit.count === 1 ? "" : "s"})</td>
       </tr>`
           : ""
       }
@@ -126,7 +131,7 @@ export function buildInvoiceEmailHtml(params: {
           ? `
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">${tax.label}${tax.ratePercent != null ? ` (${formatRate(tax.ratePercent)}%)` : ""}</td>
-        <td style="padding: 8px 0; font-size: 13px;">$${tax.amount.toFixed(2)}</td>
+        <td style="padding: 8px 0; font-size: 13px;">${money(tax.amount)}</td>
       </tr>`
           : ""
       }

@@ -17,29 +17,29 @@ import {
   searchRefundableRides,
   refundRide,
   returnVellonFee,
+  type Revenue,
   type RevenueSummary,
   type ServiceFees,
   type Invoice,
   type DisputeCosts,
   type StrandedSettlements,
   type SettlementReconciliation,
+  type SettlementByCurrency,
   type SettlementState,
   type RefundsByReason,
   type RefundReasonKey,
   type RefundableRide,
   type RefundReason,
 } from "@/app/(app)/[slug]/revenue/actions";
+import { formatMoney, sortCurrencies } from "@/lib/money";
 
 // Dark-mode categorical slots 1 (blue) & 2 (aqua) — validated CVD-safe pair.
 const CARD = "#3987e5";
 const CASH = "#199e70";
 
-const cad = (n: number) =>
-  new Intl.NumberFormat("en-CA", {
-    style: "currency",
-    currency: "CAD",
-    maximumFractionDigits: 2,
-  }).format(n);
+// Only for what is always Canadian (Vellon's old platform charges, disputes) or
+// already converted. Anything else goes through formatMoney with its currency.
+const cad = (n: number) => formatMoney(n, "CAD");
 
 const card = "rounded-xl border border-zinc-800 bg-zinc-900/40 p-4";
 
@@ -84,7 +84,9 @@ type RefundsResult = Awaited<ReturnType<typeof getRefundsByReason>>;
 
 export function RevenueDashboard({ slug }: { slug: string }) {
   const [preset, setPreset] = useState(2); // "6 months"
-  const [rev, setRev] = useState<RevenueSummary | null>(null);
+  const [revenue, setRevenue] = useState<Revenue | null>(null);
+  // "ALL" = everything together in CAD. Only offered with 2+ currencies.
+  const [view, setView] = useState("ALL");
   const [settlement, setSettlement] = useState<SettlementResult | null>(null);
   const [disputeCosts, setDisputeCosts] = useState<DisputeCostsResult | null>(null);
   const [stranded, setStranded] = useState<StrandedResult | null>(null);
@@ -97,7 +99,7 @@ export function RevenueDashboard({ slug }: { slug: string }) {
     startTransition(async () => {
       const res = await getRevenueOverview(slug, { fromISO, toISO });
       if (res.revenue.ok) {
-        setRev(res.revenue.data);
+        setRevenue(res.revenue.data);
         setError(null);
       } else setError(res.revenue.error);
       setSettlement(res.settlement);
@@ -110,6 +112,19 @@ export function RevenueDashboard({ slug }: { slug: string }) {
   useEffect(() => {
     load();
   }, [load]);
+
+  // A range can lack the chosen currency, or the rates behind "All": fall back
+  // to CAD rather than an empty page.
+  const several = (revenue?.currencies.length ?? 0) > 1;
+  const shown =
+    !revenue ? null
+    : view === "ALL" ? (revenue.combined ? "ALL" : "CAD")
+    : revenue.byCurrency[view] ? view
+    : revenue.combined ? "ALL" : "CAD";
+  const rev: RevenueSummary | null =
+    !revenue || !shown ? null : shown === "ALL" ? revenue.combined : revenue.byCurrency[shown];
+  const converted = several && shown === "ALL";
+  const money = (n: number) => formatMoney(n, rev?.currency ?? "CAD");
 
   return (
     <div>
@@ -153,20 +168,24 @@ export function RevenueDashboard({ slug }: { slug: string }) {
         </p>
       )}
 
-      {rev && (
+      {revenue && rev && (
         <div className="mt-6 space-y-8">
+          {several && (
+            <CurrencyBar revenue={revenue} shown={shown!} onPick={setView} />
+          )}
+
           {/* KPI row */}
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             <Tile
-              label="Platform fees"
-              value={cad(rev.totals.fee)}
+              label={converted ? "Platform fees, all in CAD" : "Platform fees"}
+              value={(converted ? "≈ " : "") + money(rev.totals.fee)}
               accent
               sub={
                 [
                   rev.totals.cancelFee !== 0
-                    ? `incl. ${cad(rev.totals.cancelFee)} cancellation fees`
+                    ? `incl. ${money(rev.totals.cancelFee)} cancellation fees`
                     : null,
-                  rev.totals.refunds > 0 ? `net of ${cad(rev.totals.refunds)} refunded` : null,
+                  rev.totals.refunds > 0 ? `net of ${money(rev.totals.refunds)} refunded` : null,
                 ]
                   .filter(Boolean)
                   .join(" · ") || undefined
@@ -174,11 +193,11 @@ export function RevenueDashboard({ slug }: { slug: string }) {
             />
             <Tile
               label="Card fees"
-              value={cad(rev.totals.cardFee)}
+              value={money(rev.totals.cardFee)}
               dot={CARD}
               sub={
                 rev.totals.feeReturned > 0
-                  ? `auto-collected, net of ${cad(rev.totals.feeReturned)} returned to companies`
+                  ? `auto-collected, net of ${money(rev.totals.feeReturned)} returned to companies`
                   : rev.totals.refunds > 0
                     ? "auto-collected, net of refunds"
                     : "auto-collected"
@@ -188,11 +207,11 @@ export function RevenueDashboard({ slug }: { slug: string }) {
                 so they share the tile; it is renamed only once there are some. */}
             <Tile
               label={rev.totals.accountFee !== 0 ? "Billed fees" : "Cash fees"}
-              value={cad(rev.totals.cashFee)}
+              value={money(rev.totals.cashFee)}
               dot={CASH}
               sub={
                 rev.totals.accountFee !== 0
-                  ? `cash ${cad(rev.totals.cashFee - rev.totals.accountFee)} · account rides ${cad(rev.totals.accountFee)} · billed monthly`
+                  ? `cash ${money(rev.totals.cashFee - rev.totals.accountFee)} · account rides ${money(rev.totals.accountFee)} · billed monthly`
                   : "billed monthly"
               }
             />
@@ -207,17 +226,17 @@ export function RevenueDashboard({ slug }: { slug: string }) {
             <div className={card}>
               <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
                 <p className="text-sm text-zinc-400">GST/HST charged on fees</p>
-                <p className="text-lg font-semibold text-zinc-100">{cad(rev.totals.feeTax)}</p>
+                <p className="text-lg font-semibold text-zinc-100">{money(rev.totals.feeTax)}</p>
               </div>
               <p className="mt-1 text-xs text-zinc-500">
-                {cad(rev.totals.cardFeeTax)} collected with card fees, {cad(rev.totals.cashFeeTax)} billed
+                {money(rev.totals.cardFeeTax)} collected with card fees, {money(rev.totals.cashFeeTax)} billed
                 on cash invoices, net of tax on fees returned. Owed to the CRA and not included in the
                 fee figures above.
               </p>
             </div>
           )}
 
-          <FeeTrend data={rev.byMonth} />
+          <FeeTrend data={rev.byMonth} currency={rev.currency} />
 
           {/* By company */}
           <section>
@@ -244,9 +263,21 @@ export function RevenueDashboard({ slug }: { slug: string }) {
                   {rev.byCompany.map((c) => (
                     <tr key={c.companyId} className="border-b border-zinc-900 last:border-0">
                       <td className="px-4 py-2.5 text-zinc-200">{c.companyName}</td>
-                      <td className="px-4 py-2.5 text-right text-zinc-400">{cad(c.cardFee)}</td>
-                      <td className="px-4 py-2.5 text-right text-zinc-400">{cad(c.cashFee)}</td>
-                      <td className="px-4 py-2.5 text-right font-medium text-zinc-100">{cad(c.totalFee)}</td>
+                      <td className="px-4 py-2.5 text-right text-zinc-400">{money(c.cardFee)}</td>
+                      <td className="px-4 py-2.5 text-right text-zinc-400">{money(c.cashFee)}</td>
+                      <td className="px-4 py-2.5 text-right font-medium text-zinc-100">
+                        {money(c.totalFee)}
+                        {c.currency !== rev.currency && (
+                          <span className="block text-xs font-normal text-zinc-500">
+                            {formatMoney(
+                              revenue.byCurrency[c.currency]?.byCompany.find(
+                                (n) => n.companyId === c.companyId,
+                              )?.totalFee ?? 0,
+                              c.currency,
+                            )}
+                          </span>
+                        )}
+                      </td>
                       <td className="px-4 py-2.5 text-right text-zinc-500">{c.rides}</td>
                     </tr>
                   ))}
@@ -262,6 +293,7 @@ export function RevenueDashboard({ slug }: { slug: string }) {
             fromISO={rangeFor(PRESETS[preset].months).fromISO}
             toISO={rangeFor(PRESETS[preset].months).toISO}
             preloaded={settlement}
+            currency={shown!}
           />
 
           <DisputeSection
@@ -283,6 +315,57 @@ export function RevenueDashboard({ slug }: { slug: string }) {
 
           <InvoiceSection slug={slug} />
         </div>
+      )}
+    </div>
+  );
+}
+
+// ── Currency switch ─────────────────────────────────────────────────
+// Shown only once a company outside Canada has activity. "All" adds everything
+// up in CAD at Bank of Canada rates, so it is approximate; each currency button
+// shows the exact figures, unconverted.
+function CurrencyBar({
+  revenue,
+  shown,
+  onPick,
+}: {
+  revenue: Revenue;
+  shown: string;
+  onPick: (view: string) => void;
+}) {
+  const options = [...(revenue.combined ? ["ALL"] : []), ...revenue.currencies];
+  return (
+    <div>
+      <div className="inline-flex rounded-md border border-zinc-800 p-0.5">
+        {options.map((o) => (
+          <button
+            key={o}
+            onClick={() => onPick(o)}
+            aria-pressed={o === shown}
+            className={
+              "rounded px-2.5 py-1 text-xs " +
+              (o === shown ? "bg-zinc-800 text-zinc-100" : "text-zinc-500 hover:text-zinc-300")
+            }
+          >
+            {o === "ALL" ? "All in CAD" : o}
+          </button>
+        ))}
+      </div>
+      {shown === "ALL" && (
+        <p className="mt-2 text-xs text-zinc-500">
+          {revenue.currencies
+            .map((c) => formatMoney(revenue.byCurrency[c].totals.fee, c))
+            .join(" + ")}
+          , converted at Bank of Canada rates: each past month at its average, this month at
+          the latest rate ({revenue.rates.map((r) => `1 ${r.currency} = ${r.rate.toFixed(4)} CAD`).join(", ")}).
+          Approximate: Stripe also keeps about 2% when it converts a card fee, and a cash fee
+          is only converted once the company pays it.
+        </p>
+      )}
+      {revenue.ratesError && (
+        <p className="mt-2 text-xs text-amber-400">
+          The combined total is unavailable: {revenue.ratesError} Each currency below is exact.
+        </p>
       )}
     </div>
   );
@@ -366,13 +449,16 @@ function SettlementSection({
   fromISO,
   toISO,
   preloaded,
+  currency,
 }: {
   slug: string;
   fromISO: string;
   toISO: string;
   preloaded: SettlementResult | null;
+  /** A currency, or "ALL": one block per currency, since it is never converted. */
+  currency: string;
 }) {
-  const [data, setData] = useState<SettlementReconciliation | null>(null);
+  const [data, setData] = useState<SettlementByCurrency | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
 
@@ -398,26 +484,12 @@ function SettlementSection({
     }
   }, [preloaded, load]);
 
-  // Only render a state tile if it has activity — keeps the row focused on what
-  // actually happened this period rather than a grid of zeros.
-  const activeStates = data
-    ? STATE_ORDER.filter((s) => data.byState[s].rides > 0)
-    : [];
-
-  // Footer sums the per-company columns (not byState) so it reconciles to the
-  // exact same cent as the rows above it — total == the five columns' sum.
-  const footer = useMemo(() => {
-    const f = { paidDrivers: 0, paidCompanies: 0, held: 0, attention: 0, other: 0, total: 0 };
-    for (const c of data?.byCompany ?? []) {
-      f.paidDrivers += c.paidDrivers;
-      f.paidCompanies += c.paidCompanies;
-      f.held += c.held;
-      f.attention += c.attention;
-      f.other += c.other;
-      f.total += c.total;
-    }
-    return f;
-  }, [data]);
+  const blocks = !data
+    ? []
+    : currency !== "ALL"
+      ? [currency]
+      : Object.keys(data).filter((c) => data[c].totalRides > 0);
+  if (data && blocks.length === 0) blocks.push("CAD");
 
   return (
     <section>
@@ -440,7 +512,52 @@ function SettlementSection({
         </p>
       )}
 
-      {data && data.totalRides === 0 && !error && (
+      {!error &&
+        data &&
+        blocks.map((c) => (
+          <div key={c}>
+            {blocks.length > 1 && (
+              <p className="mt-4 text-xs font-medium text-zinc-400">{c}</p>
+            )}
+            <SettlementBlock data={data[c]} currency={c} />
+          </div>
+        ))}
+    </section>
+  );
+}
+
+function SettlementBlock({
+  data,
+  currency,
+}: {
+  /** Undefined when the range has no card rides in this currency. */
+  data: SettlementReconciliation | undefined;
+  currency: string;
+}) {
+  const money = (n: number) => formatMoney(n, currency);
+
+  // Only render a state tile if it has activity — keeps the row focused on what
+  // actually happened this period rather than a grid of zeros.
+  const activeStates = data ? STATE_ORDER.filter((s) => data.byState[s].rides > 0) : [];
+
+  // Footer sums the per-company columns (not byState) so it reconciles to the
+  // exact same cent as the rows above it — total == the five columns' sum.
+  const footer = useMemo(() => {
+    const f = { paidDrivers: 0, paidCompanies: 0, held: 0, attention: 0, other: 0, total: 0 };
+    for (const c of data?.byCompany ?? []) {
+      f.paidDrivers += c.paidDrivers;
+      f.paidCompanies += c.paidCompanies;
+      f.held += c.held;
+      f.attention += c.attention;
+      f.other += c.other;
+      f.total += c.total;
+    }
+    return f;
+  }, [data]);
+
+  return (
+    <>
+      {(!data || data.totalRides === 0) && (
         <p className="mt-3 rounded-xl border border-zinc-800 px-4 py-6 text-center text-sm text-zinc-500">
           No completed card rides in this range.
         </p>
@@ -451,7 +568,7 @@ function SettlementSection({
           {data.attentionRides > 0 && (
             <p className="mt-3 rounded-md border border-red-900/50 bg-red-950/30 px-3 py-2 text-sm text-red-300">
               {data.attentionRides} ride{data.attentionRides === 1 ? "" : "s"} in a
-              failed or manual-review state ({cad(data.byState.attention.amount)}).
+              failed or manual-review state ({money(data.byState.attention.amount)}).
               See the routes below — these are also on the Needs Attention list.
             </p>
           )}
@@ -462,7 +579,7 @@ function SettlementSection({
               <Tile
                 key={s}
                 label={STATE_META[s].label}
-                value={cad(data.byState[s].amount)}
+                value={money(data.byState[s].amount)}
                 dot={STATE_META[s].dot}
                 sub={`${data.byState[s].rides} ride${
                   data.byState[s].rides === 1 ? "" : "s"
@@ -492,22 +609,22 @@ function SettlementSection({
                   <tr key={c.companyId} className="border-b border-zinc-900 last:border-0">
                     <td className="px-4 py-2.5 text-zinc-200">{c.companyName}</td>
                     <td className="px-4 py-2.5 text-right text-zinc-400">
-                      {c.paidDrivers > 0 ? cad(c.paidDrivers) : "—"}
+                      {c.paidDrivers > 0 ? money(c.paidDrivers) : "—"}
                     </td>
                     <td className="px-4 py-2.5 text-right text-zinc-400">
-                      {c.paidCompanies > 0 ? cad(c.paidCompanies) : "—"}
+                      {c.paidCompanies > 0 ? money(c.paidCompanies) : "—"}
                     </td>
                     <td className="px-4 py-2.5 text-right text-amber-300/80">
-                      {c.held > 0 ? cad(c.held) : "—"}
+                      {c.held > 0 ? money(c.held) : "—"}
                     </td>
                     <td className="px-4 py-2.5 text-right text-red-300/80">
-                      {c.attention > 0 ? cad(c.attention) : "—"}
+                      {c.attention > 0 ? money(c.attention) : "—"}
                     </td>
                     <td className="px-4 py-2.5 text-right text-zinc-500">
-                      {c.other !== 0 ? cad(c.other) : "—"}
+                      {c.other !== 0 ? money(c.other) : "—"}
                     </td>
                     <td className="px-4 py-2.5 text-right font-medium text-zinc-100">
-                      {cad(c.total)}
+                      {money(c.total)}
                     </td>
                     <td className="px-4 py-2.5 text-right text-zinc-500">{c.rides}</td>
                   </tr>
@@ -517,22 +634,22 @@ function SettlementSection({
                 <tr className="border-t border-zinc-800 text-sm">
                   <td className="px-4 py-2.5 text-zinc-500">All companies</td>
                   <td className="px-4 py-2.5 text-right text-zinc-400">
-                    {cad(footer.paidDrivers)}
+                    {money(footer.paidDrivers)}
                   </td>
                   <td className="px-4 py-2.5 text-right text-zinc-400">
-                    {cad(footer.paidCompanies)}
+                    {money(footer.paidCompanies)}
                   </td>
                   <td className="px-4 py-2.5 text-right text-amber-300/80">
-                    {cad(footer.held)}
+                    {money(footer.held)}
                   </td>
                   <td className="px-4 py-2.5 text-right text-red-300/80">
-                    {cad(footer.attention)}
+                    {money(footer.attention)}
                   </td>
                   <td className="px-4 py-2.5 text-right text-zinc-500">
-                    {cad(footer.other)}
+                    {money(footer.other)}
                   </td>
                   <td className="px-4 py-2.5 text-right font-semibold text-zinc-100">
-                    {cad(footer.total)}
+                    {money(footer.total)}
                   </td>
                   <td className="px-4 py-2.5 text-right text-zinc-500">
                     {data.totalRides}
@@ -564,7 +681,7 @@ function SettlementSection({
                       </td>
                       <td className="px-4 py-2.5 text-right text-zinc-500">{r.rides}</td>
                       <td className="px-4 py-2.5 text-right font-medium text-zinc-200">
-                        {cad(r.amount)}
+                        {money(r.amount)}
                       </td>
                     </tr>
                   ))}
@@ -574,7 +691,7 @@ function SettlementSection({
           </details>
         </>
       )}
-    </section>
+    </>
   );
 }
 
@@ -881,6 +998,7 @@ function ServiceSplitSection({ rev }: { rev: RevenueSummary }) {
     );
   }
   const { ride, delivery } = rev.byService;
+  const money = (n: number) => formatMoney(n, rev.currency);
   const rows: { label: string; key: keyof ServiceFees; money?: boolean; note?: string }[] = [
     { label: "Trips", key: "trips" },
     { label: "% fee", key: "percentFee", money: true },
@@ -889,7 +1007,7 @@ function ServiceSplitSection({ rev }: { rev: RevenueSummary }) {
     { label: "Cancellation fees", key: "cancelFee", money: true },
     { label: "Fees returned", key: "feeReturned", money: true },
   ];
-  const fmt = (v: number, money?: boolean) => (money ? cad(v) : v.toLocaleString());
+  const fmt = (v: number, isMoney?: boolean) => (isMoney ? money(v) : v.toLocaleString());
   const deliveryCompanies = rev.byCompanyService.filter((c) => c.delivery !== 0 || c.deliveries > 0);
   return (
     <section>
@@ -930,8 +1048,8 @@ function ServiceSplitSection({ rev }: { rev: RevenueSummary }) {
             </tr>
             <tr>
               <td className="px-4 py-2.5 font-medium text-zinc-200">Total fees</td>
-              <td className="px-4 py-2.5 text-right font-medium text-zinc-100">{cad(ride.total)}</td>
-              <td className="px-4 py-2.5 text-right font-medium text-zinc-100">{cad(delivery.total)}</td>
+              <td className="px-4 py-2.5 text-right font-medium text-zinc-100">{money(ride.total)}</td>
+              <td className="px-4 py-2.5 text-right font-medium text-zinc-100">{money(delivery.total)}</td>
             </tr>
           </tbody>
         </table>
@@ -951,8 +1069,8 @@ function ServiceSplitSection({ rev }: { rev: RevenueSummary }) {
               {deliveryCompanies.map((c) => (
                 <tr key={c.companyId} className="border-b border-zinc-900 last:border-0">
                   <td className="px-4 py-2.5 text-zinc-200">{c.companyName}</td>
-                  <td className="px-4 py-2.5 text-right text-zinc-400">{cad(c.ride)}</td>
-                  <td className="px-4 py-2.5 text-right text-zinc-400">{cad(c.delivery)}</td>
+                  <td className="px-4 py-2.5 text-right text-zinc-400">{money(c.ride)}</td>
+                  <td className="px-4 py-2.5 text-right text-zinc-400">{money(c.delivery)}</td>
                   <td className="px-4 py-2.5 text-right text-zinc-500">{c.deliveries}</td>
                 </tr>
               ))}
@@ -962,7 +1080,7 @@ function ServiceSplitSection({ rev }: { rev: RevenueSummary }) {
       )}
       {rev.totals.refunds > 0 && (
         <p className="mt-2 text-xs text-zinc-600">
-          {cad(rev.totals.refunds)} of older refund losses isn&apos;t split by type and is only in the headline.
+          {money(rev.totals.refunds)} of older refund losses isn&apos;t split by type and is only in the headline.
         </p>
       )}
     </section>
@@ -979,15 +1097,15 @@ function niceCeil(n: number): number {
   return step * magnitude;
 }
 
-const compactCad = (n: number) =>
-  new Intl.NumberFormat("en-CA", {
-    style: "currency",
-    currency: "CAD",
-    maximumFractionDigits: 0,
-  }).format(n);
-
 // ── Monthly fee trend: stacked bars (cash + card) with axis + hover tooltip ──
-function FeeTrend({ data }: { data: RevenueSummary["byMonth"] }) {
+function FeeTrend({
+  data,
+  currency,
+}: {
+  data: RevenueSummary["byMonth"];
+  currency: string;
+}) {
+  const money = (n: number) => formatMoney(n, currency);
   const [hover, setHover] = useState<number | null>(null);
   const niceMax = niceCeil(Math.max(1, ...data.map((d) => d.totalFee)));
   const ticks = [niceMax, (niceMax * 3) / 4, niceMax / 2, niceMax / 4, 0];
@@ -1020,7 +1138,7 @@ function FeeTrend({ data }: { data: RevenueSummary["byMonth"] }) {
           style={{ height: PLOT_H }}
         >
           {ticks.map((t) => (
-            <span key={t}>{compactCad(t)}</span>
+            <span key={t}>{formatMoney(t, currency, 0)}</span>
           ))}
         </div>
 
@@ -1055,7 +1173,7 @@ function FeeTrend({ data }: { data: RevenueSummary["byMonth"] }) {
                 >
                   {d.totalFee > 0 && (
                     <div className="pointer-events-none mb-1 text-center text-[10px] tabular-nums text-zinc-300">
-                      {cad(d.totalFee)}
+                      {money(d.totalFee)}
                     </div>
                   )}
                   {/* capped-width stacked column: card (free end, rounded) on
@@ -1088,11 +1206,11 @@ function FeeTrend({ data }: { data: RevenueSummary["byMonth"] }) {
                     <div className="pointer-events-none absolute -top-2 left-1/2 z-10 w-36 -translate-x-1/2 -translate-y-full rounded-lg border border-zinc-700 bg-zinc-950 p-2.5 text-xs shadow-xl">
                       <p className="font-medium text-zinc-200">{monthLabel(d.month)}</p>
                       <div className="mt-1.5 space-y-1">
-                        <Row color={CARD} label="Card" value={cad(d.cardFee)} />
-                        <Row color={CASH} label="Cash" value={cad(d.cashFee)} />
+                        <Row color={CARD} label="Card" value={money(d.cardFee)} />
+                        <Row color={CASH} label="Cash" value={money(d.cashFee)} />
                         <div className="mt-1 flex justify-between border-t border-zinc-800 pt-1 text-zinc-300">
                           <span>Total</span>
-                          <span className="tabular-nums">{cad(d.totalFee)}</span>
+                          <span className="tabular-nums">{money(d.totalFee)}</span>
                         </div>
                       </div>
                     </div>
@@ -1238,10 +1356,14 @@ function InvoiceSection({ slug }: { slug: string }) {
   // invoice is fee + tax, which is a receivable and not revenue. A single
   // ambiguous "total" is how one of those silently becomes the other.
   const totals = useMemo(() => {
+    // One line per currency: receivables in different currencies are never added.
     const live = invoices.filter((i) => i.status !== "void");
-    const fee = live.reduce((s, i) => s + Number(i.amount_due), 0);
-    const tax = live.reduce((s, i) => s + Number(i.tax_amount ?? 0), 0);
-    return { fee, tax, receivable: fee + tax };
+    return sortCurrencies((live.length > 0 ? live : invoices).map((i) => i.currency)).map((currency) => {
+      const own = live.filter((i) => i.currency === currency);
+      const fee = own.reduce((s, i) => s + Number(i.amount_due), 0);
+      const tax = own.reduce((s, i) => s + Number(i.tax_amount ?? 0), 0);
+      return { currency, fee, tax, receivable: fee + tax };
+    });
   }, [invoices]);
 
   return (
@@ -1325,7 +1447,7 @@ function InvoiceSection({ slug }: { slug: string }) {
               <tr key={inv.id} className="border-b border-zinc-900 last:border-0">
                 <td className="px-4 py-2.5 text-zinc-200">{inv.company_name}</td>
                 <td className="px-4 py-2.5 text-right text-zinc-400">
-                  {cad(Number(inv.cash_fares_total))}
+                  {formatMoney(Number(inv.cash_fares_total), inv.currency)}
                   <span className="ml-1 text-xs text-zinc-600">
                     ({inv.ride_count})
                   </span>
@@ -1334,10 +1456,10 @@ function InvoiceSection({ slug }: { slug: string }) {
                   {Number(inv.fee_percent)}%
                 </td>
                 <td className="px-4 py-2.5 text-right font-medium text-zinc-100">
-                  {cad(Number(inv.total_due ?? inv.amount_due))}
+                  {formatMoney(Number(inv.total_due ?? inv.amount_due), inv.currency)}
                   {inv.tax_amount != null && Number(inv.tax_amount) > 0 && (
                     <span className="block text-xs font-normal text-zinc-600">
-                      incl. {cad(Number(inv.tax_amount))} {inv.tax_label ?? "tax"}
+                      incl. {formatMoney(Number(inv.tax_amount), inv.currency)} {inv.tax_label ?? "tax"}
                     </span>
                   )}
                 </td>
@@ -1356,9 +1478,17 @@ function InvoiceSection({ slug }: { slug: string }) {
                     <ActBtn onClick={() => preview(inv.id)} muted>
                       {previewingId === inv.id ? "…" : "Preview / Download PDF"}
                     </ActBtn>
-                    {inv.status === "draft" && (
-                      <ActBtn onClick={() => send(inv.id)}>Send invoice</ActBtn>
-                    )}
+                    {inv.status === "draft" &&
+                      (inv.currency === "CAD" ? (
+                        <ActBtn onClick={() => send(inv.id)}>Send invoice</ActBtn>
+                      ) : (
+                        <span
+                          className="self-center text-xs text-zinc-500"
+                          title="There is no way yet for a company outside Canada to pay an invoice."
+                        >
+                          Sending not available
+                        </span>
+                      ))}
                     {inv.status === "sent" && (
                       <ActBtn onClick={() => setStatus(inv.id, "paid")}>
                         Mark paid
@@ -1381,20 +1511,23 @@ function InvoiceSection({ slug }: { slug: string }) {
           </tbody>
           {invoices.length > 0 && (
             <tfoot>
-              <tr className="border-t border-zinc-800 text-sm">
-                <td className="px-4 py-2.5 text-zinc-500" colSpan={3}>
-                  Receivable this month (excl. void)
-                  {totals.tax > 0 && (
-                    <span className="block text-xs text-zinc-600">
-                      Fee revenue {cad(totals.fee)} + tax {cad(totals.tax)}
-                    </span>
-                  )}
-                </td>
-                <td className="px-4 py-2.5 text-right font-semibold text-accent">
-                  {cad(totals.receivable)}
-                </td>
-                <td colSpan={2} />
-              </tr>
+              {totals.map((t) => (
+                <tr key={t.currency} className="border-t border-zinc-800 text-sm">
+                  <td className="px-4 py-2.5 text-zinc-500" colSpan={3}>
+                    Receivable this month (excl. void)
+                    {totals.length > 1 && ` · ${t.currency}`}
+                    {t.tax > 0 && (
+                      <span className="block text-xs text-zinc-600">
+                        Fee revenue {formatMoney(t.fee, t.currency)} + tax {formatMoney(t.tax, t.currency)}
+                      </span>
+                    )}
+                  </td>
+                  <td className="px-4 py-2.5 text-right font-semibold text-accent">
+                    {formatMoney(t.receivable, t.currency)}
+                  </td>
+                  <td colSpan={2} />
+                </tr>
+              ))}
             </tfoot>
           )}
         </table>
@@ -1695,8 +1828,8 @@ function RefundSection({ slug }: { slug: string }) {
         return;
       }
       setNote(
-        `Returned ${cad(res.returnedCents / 100)} to ${r.companyName}` +
-          (res.taxCents > 0 ? ` (includes ${cad(res.taxCents / 100)} tax).` : "."),
+        `Returned ${formatMoney(res.returnedCents / 100, r.currency)} to ${r.companyName}` +
+          (res.taxCents > 0 ? ` (includes ${formatMoney(res.taxCents / 100, r.currency)} tax).` : "."),
       );
       const again = await searchRefundableRides(slug, { phone });
       if (again.ok) setRides(again.data);
@@ -1767,10 +1900,10 @@ function RefundSection({ slug }: { slug: string }) {
                   <td className="px-4 py-2.5 text-zinc-300">{r.companyName}</td>
                   <td className="px-4 py-2.5 text-zinc-400">{r.driverName ?? "—"}</td>
                   <td className="px-4 py-2.5 text-right text-zinc-200">
-                    {r.fareFinal != null ? cad(r.fareFinal) : "—"}
+                    {r.fareFinal != null ? formatMoney(r.fareFinal, r.currency) : "—"}
                   </td>
                   <td className="px-4 py-2.5 text-right text-zinc-400">
-                    {r.refundedCents > 0 ? cad(r.refundedCents / 100) : "—"}
+                    {r.refundedCents > 0 ? formatMoney(r.refundedCents / 100, r.currency) : "—"}
                   </td>
                   <td className="px-4 py-2.5 text-right">
                     {r.refundable ? (
@@ -1783,7 +1916,7 @@ function RefundSection({ slug }: { slug: string }) {
                     ) : r.feeCents != null ? (
                       r.feeReturnedAt ? (
                         <span className="text-xs text-zinc-500">
-                          Fee returned {fmtDate(r.feeReturnedAt)} ({cad(r.feeCents / 100)})
+                          Fee returned {fmtDate(r.feeReturnedAt)} ({formatMoney(r.feeCents / 100, r.currency)})
                         </span>
                       ) : armedFee === r.id ? (
                         <span className="inline-flex items-center gap-2">
@@ -1792,7 +1925,7 @@ function RefundSection({ slug }: { slug: string }) {
                             disabled={pending}
                             className="rounded-md border border-amber-700 bg-amber-950/40 px-2.5 py-1 text-xs text-amber-200 hover:bg-amber-950/70 disabled:opacity-50"
                           >
-                            {pending ? "…" : `Confirm: return ${cad(r.feeCents / 100)}`}
+                            {pending ? "…" : `Confirm: return ${formatMoney(r.feeCents / 100, r.currency)}`}
                           </button>
                           <button
                             onClick={() => setArmedFee(null)}
@@ -1807,7 +1940,7 @@ function RefundSection({ slug }: { slug: string }) {
                           onClick={() => setArmedFee(r.id)}
                           title={
                             r.feeTaxCents > 0
-                              ? `Vellon's fee ${cad((r.feeCents - r.feeTaxCents) / 100)} + ${cad(r.feeTaxCents / 100)} tax, back to the company. The passenger's fare is not touched.`
+                              ? `Vellon's fee ${formatMoney((r.feeCents - r.feeTaxCents) / 100, r.currency)} + ${formatMoney(r.feeTaxCents / 100, r.currency)} tax, back to the company. The passenger's fare is not touched.`
                               : "Vellon's fee, back to the company. The passenger's fare is not touched."
                           }
                           className="rounded-md border border-amber-800/60 px-2.5 py-1 text-xs text-amber-300 hover:bg-amber-950/40"

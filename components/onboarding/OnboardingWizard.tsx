@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState, useTransition } from "react";
-import { COMPANY_TIMEZONES, slugPreview } from "@/lib/companyIdentity";
+import { FLAT_FEES, TAX_LABEL_MAX, slugPreview, type FlatFees } from "@/lib/companyIdentity";
+import { COUNTRIES, countryOf } from "@/lib/countries";
 import { useSearchParams } from "next/navigation";
 import {
   createCompany,
@@ -31,6 +32,8 @@ type CompanyInput = {
   billingEmail: string;
   billingAddress: string;
   timezone: string;
+  country: string;
+  abroad?: FlatFees & { taxLabel: string; taxRatePercent: number };
 };
 
 // The first step of a resumed company that still has real work left. Company +
@@ -52,6 +55,12 @@ export function OnboardingWizard({ slug }: { slug: string }) {
   const [error, setError] = useState<string | null>(null);
   // Only so the slug placeholder can show what the name would derive to.
   const [namePreview, setNamePreview] = useState("");
+
+  // Drives the currency hints, the time zone list and the fields that have no
+  // sensible default outside Canada.
+  const [countryCode, setCountryCode] = useState("CA");
+  const country = countryOf(countryCode)!;
+  const abroad = country.code !== "CA";
 
   // carried state
   const [companyId, setCompanyId] = useState<string | null>(null);
@@ -75,6 +84,7 @@ export function OnboardingWizard({ slug }: { slug: string }) {
 
   function resetWizard() {
     setStep(0);
+    setCountryCode("CA");
     setCompanyId(null);
     setCompanyName("");
     setAdminId(null);
@@ -116,6 +126,8 @@ export function OnboardingWizard({ slug }: { slug: string }) {
         billingEmail: data.billingEmail,
         billingAddress: data.billingAddress,
         timezone: data.timezone,
+        country: data.country,
+        abroad: data.abroad,
         slug: data.slug,
         studentDiscountEnabled: false,
         force,
@@ -194,6 +206,17 @@ export function OnboardingWizard({ slug }: { slug: string }) {
                   billingEmail: String(f.get("billingEmail") || ""),
                   billingAddress: String(f.get("billingAddress") || ""),
                   timezone: String(f.get("timezone") || ""),
+                  country: country.code,
+                  abroad: abroad
+                    ? {
+                        taxLabel: String(f.get("taxLabel") || ""),
+                        taxRatePercent: Number(f.get("taxRate")),
+                        vellonRideFee: Number(f.get("vellonRideFee")),
+                        courierVellonFee: Number(f.get("courierVellonFee")),
+                        courierPriorityFee: Number(f.get("courierPriorityFee")),
+                        cancelVellonFee: Number(f.get("cancelVellonFee")),
+                      }
+                    : undefined,
                 },
                 false,
               );
@@ -222,7 +245,27 @@ export function OnboardingWizard({ slug }: { slug: string }) {
                 would pick. It can be changed later, but only in step with a build.
               </p>
             </div>
-            <div className="grid grid-cols-3 gap-3">
+            <div className="space-y-1.5">
+              <label className={label}>Country</label>
+              <select
+                name="country"
+                value={countryCode}
+                onChange={(e) => setCountryCode(e.target.value)}
+                className={input}
+              >
+                {COUNTRIES.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.name} ({c.currency})
+                  </option>
+                ))}
+              </select>
+              <p className="text-xs text-zinc-500">
+                Sets the currency and the Stripe account&rsquo;s country. It cannot
+                be changed once the company has a Stripe account or a ride.
+              </p>
+            </div>
+            {/* key: a new country clears amounts typed in another currency. */}
+            <div key={`fares-${countryCode}`} className="grid grid-cols-3 gap-3">
               <div className="space-y-1.5">
                 <label className={label}>Fee %</label>
                 <input
@@ -235,37 +278,88 @@ export function OnboardingWizard({ slug }: { slug: string }) {
                 />
               </div>
               <div className="space-y-1.5">
-                <label className={label}>Base fare</label>
+                <label className={label}>Base fare{abroad && ` (${country.currency})`}</label>
                 <input
                   name="base"
                   type="number"
                   step="0.01"
-                  defaultValue={4}
+                  defaultValue={abroad ? undefined : 4}
                   required
                   className={input}
                 />
               </div>
               <div className="space-y-1.5">
-                <label className={label}>Per km</label>
+                <label className={label}>Per km{abroad && ` (${country.currency})`}</label>
                 <input
                   name="rate"
                   type="number"
                   step="0.01"
-                  defaultValue={2}
+                  defaultValue={abroad ? undefined : 2}
                   required
                   className={input}
                 />
               </div>
             </div>
+            {abroad && (
+              <fieldset key={`fees-${countryCode}`} className="space-y-3">
+                <legend className={label}>
+                  Vellon fees per trip ({country.currency}, before tax)
+                </legend>
+                <div className="grid grid-cols-2 gap-3">
+                  {FLAT_FEES.map((fee) => (
+                    <div key={fee.key} className="space-y-1">
+                      <span className="block text-xs text-zinc-500">{fee.label}</span>
+                      <input
+                        name={fee.key}
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        max={fee.max}
+                        required
+                        className={input}
+                      />
+                    </div>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className={label}>Tax label</label>
+                    <input
+                      name="taxLabel"
+                      required
+                      maxLength={TAX_LABEL_MAX}
+                      placeholder={country.code === "US" ? "SALES TAX" : "VAT"}
+                      className={input}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className={label}>Tax rate %</label>
+                    <input
+                      name="taxRate"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      max="100"
+                      required
+                      className={input}
+                    />
+                  </div>
+                </div>
+                <p className="text-xs text-zinc-500">
+                  Nothing is filled in on purpose: the usual amounts are Canadian.
+                  The tax is the company&rsquo;s own, printed on passenger receipts.
+                </p>
+              </fieldset>
+            )}
             <div className="space-y-1.5">
               <label className={label}>Time zone</label>
               {/* No preselection on purpose: a default would quietly put an
                   Ontario company on Atlantic time. */}
-              <select name="timezone" required defaultValue="" className={input}>
+              <select key={countryCode} name="timezone" required defaultValue="" className={input}>
                 <option value="" disabled>
                   Choose where the company operates…
                 </option>
-                {COMPANY_TIMEZONES.map((z) => (
+                {country.timezones.map((z) => (
                   <option key={z.zone} value={z.zone}>
                     {z.label}
                   </option>
@@ -277,7 +371,9 @@ export function OnboardingWizard({ slug }: { slug: string }) {
               </p>
             </div>
             <div className="space-y-1.5">
-              <label className={label}>HST number (optional)</label>
+              <label className={label}>
+                {abroad ? "Tax registration number" : "HST number"} (optional)
+              </label>
               <input name="hst" className={input} />
             </div>
             <div className="space-y-1.5">

@@ -15,6 +15,8 @@
 // complained about. So this file validates and PREVIEWS; it never predicts.
 // Leave the suffix blank at creation and the database fills it.
 
+import { countryOf } from "./countries";
+
 /**
  * Slug preview only — the database is authoritative.
  *
@@ -136,28 +138,44 @@ export function taxLinePreview(label: string, rate: number): string {
 }
 
 /**
- * The zones a company may run on — `companies.timezone`'s CHECK allowlist
- * (mgcj-app migration 20261024020000), in the same order. Every wall-clock
- * time the company's apps, dashboard, SMS and receipts show is in this zone,
- * and the invoicing month (ops_revenue) is its local month.
+ * The zones a company may run on, by country (lib/countries.ts). Every
+ * wall-clock time the company's apps, dashboard, SMS and receipts show is in
+ * this zone, and the invoicing month (ops_revenue) is its local month.
  *
- * A closed list on purpose: the mobile app's Intl polyfill throws on a zone it
- * does not carry. Extend it only together with that migration's allowlist.
+ * mgcj's CHECK companies_timezone_allowed (20261024020000) has the final say: a
+ * closed list on purpose, because the mobile app's Intl polyfill throws on a
+ * zone it does not carry. Today it holds the Canadian zones only.
  */
-export const COMPANY_TIMEZONES: ReadonlyArray<{ zone: string; label: string }> = [
-  { zone: "America/St_Johns", label: "Newfoundland (St. John's)" },
-  { zone: "America/Halifax", label: "Atlantic (Halifax)" },
-  { zone: "America/Toronto", label: "Eastern (Toronto)" },
-  { zone: "America/Winnipeg", label: "Central (Winnipeg)" },
-  { zone: "America/Regina", label: "Saskatchewan (Regina, no DST)" },
-  { zone: "America/Edmonton", label: "Mountain (Edmonton)" },
-  { zone: "America/Vancouver", label: "Pacific (Vancouver)" },
-  { zone: "America/Whitehorse", label: "Yukon (Whitehorse, no DST)" },
-];
-
-export function validateTimeZone(zone: string): string | null {
+export function validateTimeZone(zone: string, country: string): string | null {
   if (!zone) return "Choose the company's time zone.";
-  return COMPANY_TIMEZONES.some((z) => z.zone === zone)
+  return countryOf(country)?.timezones.some((z) => z.zone === zone)
     ? null
     : `"${zone}" is not one of the supported time zones.`;
+}
+
+// ── Vellon's flat fees ──────────────────────────────────────────────────────
+
+/** Per trip, in the company's currency, before tax. */
+export type FlatFees = {
+  vellonRideFee: number;
+  courierVellonFee: number;
+  courierPriorityFee: number;
+  cancelVellonFee: number;
+};
+
+/** Caps mirror mgcj's CHECKs; cancellation has none there, so 100 guards typos. */
+export const FLAT_FEES: ReadonlyArray<{ key: keyof FlatFees; label: string; max: number }> = [
+  { key: "vellonRideFee", label: "Ride fee", max: 10 },
+  { key: "courierVellonFee", label: "Courier fee", max: 10 },
+  { key: "courierPriorityFee", label: "Priority fee", max: 50 },
+  { key: "cancelVellonFee", label: "Cancellation fee", max: 100 },
+];
+
+export function validateFlatFees(fees: FlatFees): string | null {
+  for (const f of FLAT_FEES) {
+    const v = fees[f.key];
+    if (!Number.isFinite(v) || v < 0 || v > f.max)
+      return `${f.label} must be between 0 and ${f.max}.`;
+  }
+  return null;
 }
