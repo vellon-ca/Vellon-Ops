@@ -16,11 +16,35 @@ import {
   validateTaxRate,
   validateTaxLabel,
   validateTimeZone,
+  validateFlatFees,
+  type FlatFees,
 } from "@/lib/companyIdentity";
+import { countryOf } from "@/lib/countries";
 
 export type ActionResult<T> =
   | { ok: true; data: T }
   | { ok: false; error: string; duplicate?: boolean };
+
+// The database decides which countries and time zones are open, so a refusal
+// from those two CHECKs is an expected answer, not a fault.
+function closedCountryError(
+  error: { code?: string; message: string } | null,
+  countryName: string,
+): string | null {
+  return error?.code === "23514" &&
+    /companies_country_supported|companies_timezone_allowed/.test(error.message)
+    ? `${countryName} is not open yet: this project's database does not accept its country or time zone. Nothing was created.`
+    : null;
+}
+
+// Stamped on each trip at booking (ride, courier, Priority) or read when a fee
+// is charged (cancellation): an edit never reprices a booked trip.
+const flatFeeColumns = (f: FlatFees) => ({
+  vellon_ride_fee: Math.round(f.vellonRideFee * 100) / 100,
+  courier_vellon_fee: Math.round(f.courierVellonFee * 100) / 100,
+  courier_priority_fee: Math.round(f.courierPriorityFee * 100) / 100,
+  cancel_vellon_fee: Math.round(f.cancelVellonFee * 100) / 100,
+});
 
 // ── Step 1: create company ──────────────────────────────────────────
 export async function createCompany(
@@ -35,6 +59,12 @@ export async function createCompany(
   billingAddress?: string;
   studentDiscountEnabled: boolean;
   studentDiscountPct?: number;
+  // ISO 3166-1. Sets currency and distance unit. Fixed once the company has a
+  // Stripe account or a ride (mgcj 20261224010000).
+  country: string;
+  // Required outside Canada, where the database defaults (HST 14%, and flat
+  // fees in Canadian amounts) are wrong. Left to those defaults for Canada.
+  abroad?: FlatFees & { taxLabel: string; taxRatePercent: number };
   // Required: companies.timezone is NOT NULL with no default, on purpose — a
   // Halifax default would quietly run an Ontario company an hour off.
   timezone: string;
@@ -55,8 +85,25 @@ export async function createCompany(
     return { ok: false, error: "Platform fee must be between 0 and 100%." };
   if (input.baseFare < 0 || input.ratePerKm < 0)
     return { ok: false, error: "Fare values can't be negative." };
-  const zoneError = validateTimeZone(input.timezone);
+  const country = countryOf(input.country);
+  if (!country) return { ok: false, error: "Choose the company's country." };
+  const zoneError = validateTimeZone(input.timezone, country.code);
   if (zoneError) return { ok: false, error: zoneError };
+  let abroad: Record<string, string | number> = {};
+  if (country.code !== "CA") {
+    if (!input.abroad)
+      return { ok: false, error: `Enter the tax and Vellon's fees for ${country.name}.` };
+    const problem =
+      validateTaxLabel(input.abroad.taxLabel) ??
+      validateTaxRate(input.abroad.taxRatePercent) ??
+      validateFlatFees(input.abroad);
+    if (problem) return { ok: false, error: problem };
+    abroad = {
+      tax_label: input.abroad.taxLabel.trim(),
+      tax_rate_percent: input.abroad.taxRatePercent,
+      ...flatFeeColumns(input.abroad),
+    };
+  }
 
   const spoke = await loadSpoke(slug);
   const mgcj = spokeSupabase(spoke);
@@ -102,6 +149,10 @@ export async function createCompany(
       billing_email: input.billingEmail?.trim() || null,
       billing_address: input.billingAddress?.trim() || null,
       timezone: input.timezone,
+      country: country.code,
+      currency: country.currency,
+      distance_unit: country.distanceUnit,
+      ...abroad,
       student_discount_enabled: input.studentDiscountEnabled,
       student_discount_pct: input.studentDiscountEnabled
         ? (input.studentDiscountPct ?? 0)
@@ -119,7 +170,10 @@ export async function createCompany(
         ok: false,
         error: `The slug "${companySlug}" is already taken by another company. Choose a different one, or leave it blank to have one derived.`,
       };
-    return { ok: false, error: error?.message ?? "Failed to create company." };
+    return {
+      ok: false,
+      error: closedCountryError(error, country.name) ?? error?.message ?? "Failed to create company.",
+    };
   }
 
   await writeAudit({
@@ -127,7 +181,13 @@ export async function createCompany(
     projectSlug: spoke.slug,
     action: "company.create",
     target: data.id,
-    after: { name, platform_fee_percent: input.platformFeePercent },
+    after: {
+      name,
+      platform_fee_percent: input.platformFeePercent,
+      country: country.code,
+      currency: country.currency,
+      ...abroad,
+    },
   });
 
   return { ok: true, data: { companyId: data.id, name } };
@@ -408,6 +468,7 @@ const DIRECT_MIGRATION_MSG =
 
 type DirectCompany = {
   name: string;
+  country: string;
   billing_email: string | null;
   stripe_direct_account_id: string | null;
   stripe_direct_card_status: string | null;
@@ -421,7 +482,7 @@ async function loadDirectCompany(
   const { data, error } = await spokeSupabase(spoke)
     .from("companies")
     .select(
-      "name, billing_email, stripe_direct_account_id, stripe_direct_card_status, stripe_direct_payouts_status",
+      "name, country, billing_email, stripe_direct_account_id, stripe_direct_card_status, stripe_direct_payouts_status",
     )
     .eq("id", companyId)
     .maybeSingle();
@@ -529,6 +590,11 @@ export async function createDirectAccount(
       error: "Set the company's billing email first — Stripe contacts the owner there.",
     };
 
+  // Stripe fixes an account's country at creation. Never guessed.
+  const country = countryOf(company.country);
+  if (!country)
+    return { ok: false, error: `No Stripe setup for country "${company.country}".` };
+
   // The idempotency key is the company, so a double click, or a retry after
   // the write below failed, gets the SAME account back. A second account could
   // not be merged or reconfigured, only abandoned.
@@ -541,7 +607,7 @@ export async function createDirectAccount(
       // Config A: the company has a real Stripe login, Stripe bills it for
       // processing and owns its negative balances. Fixed at creation.
       dashboard: "full",
-      identity: { country: "ca", entity_type: "company" },
+      identity: { country: country.code.toLowerCase(), entity_type: "company" },
       configuration: {
         merchant: {
           mcc: "4121", // taxicabs and limousines
@@ -549,8 +615,8 @@ export async function createDirectAccount(
         },
       },
       defaults: {
-        currency: "cad",
-        locales: ["en-CA"],
+        currency: country.currency.toLowerCase(),
+        locales: [country.stripeLocale],
         profile: {
           doing_business_as: company.name,
           product_description:
@@ -582,7 +648,7 @@ export async function createDirectAccount(
     projectSlug: spoke.slug,
     action: "stripe.direct_account_create",
     target: input.companyId,
-    after: { stripe_direct_account_id: accountId },
+    after: { stripe_direct_account_id: accountId, country: country.code },
   });
 
   return readDirectAccount(spoke, input.companyId, {
@@ -604,6 +670,7 @@ export async function createDirectAccount(
 export type CompanyRow = {
   id: string;
   name: string;
+  currency: string;
   adminName: string | null;
   dispatcherCount: number;
   inviteCount: number;
@@ -620,7 +687,7 @@ export async function listCompanies(
 
   const { data: companies, error } = await mgcj
     .from("companies")
-    .select("id, name, stripe_direct_account_id, stripe_direct_card_status")
+    .select("id, name, currency, stripe_direct_account_id, stripe_direct_card_status")
     .order("name", { ascending: true });
   if (error) return { ok: false, error: error.message };
   if (!companies || companies.length === 0) return { ok: true, data: [] };
@@ -666,6 +733,7 @@ export async function listCompanies(
   const rows: CompanyRow[] = companies.map((c) => ({
     id: c.id,
     name: c.name,
+    currency: c.currency as string,
     adminName: adminByCompany.get(c.id) ?? null,
     dispatcherCount: dispatcherCountByCompany.get(c.id) ?? 0,
     inviteCount: inviteCountByCompany.get(c.id) ?? 0,
@@ -677,7 +745,9 @@ export async function listCompanies(
 }
 
 // ── Company detail (Companies page edit modal + Onboarding resume) ──
-export type CompanyDetail = CompanyRow & {
+export type CompanyDetail = CompanyRow & FlatFees & {
+  /** ISO 3166-1. Chosen at onboarding, read-only here. */
+  country: string;
   platformFeePercent: number;
   baseFare: number;
   ratePerKm: number;
@@ -695,10 +765,6 @@ export type CompanyDetail = CompanyRow & {
   taxLabel: string;
   /** IANA zone; one of COMPANY_TIMEZONES. */
   timezone: string;
-  /** Vellon-only flat fees (mgcj 20261206030000 / 20261207050000), pre-tax. */
-  courierVellonFee: number;
-  courierPriorityFee: number;
-  cancelVellonFee: number;
 };
 
 export async function getCompanyForEdit(
@@ -712,7 +778,7 @@ export async function getCompanyForEdit(
   const { data: company, error } = await mgcj
     .from("companies")
     .select(
-      "id, name, slug, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone, stripe_direct_account_id, stripe_direct_card_status, courier_vellon_fee, courier_priority_fee, cancel_vellon_fee",
+      "id, name, slug, country, currency, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone, stripe_direct_account_id, stripe_direct_card_status, vellon_ride_fee, courier_vellon_fee, courier_priority_fee, cancel_vellon_fee",
     )
     .eq("id", companyId)
     .maybeSingle();
@@ -743,6 +809,8 @@ export async function getCompanyForEdit(
     data: {
       id: company.id,
       name: company.name,
+      country: company.country as string,
+      currency: company.currency as string,
       adminName: admin?.name ?? null,
       dispatcherCount: dispatcherCount ?? 0,
       inviteCount: inviteCount ?? 0,
@@ -760,6 +828,7 @@ export async function getCompanyForEdit(
       taxRatePercent: Number(company.tax_rate_percent),
       taxLabel: (company.tax_label as string | null) || "HST",
       timezone: company.timezone as string,
+      vellonRideFee: Number(company.vellon_ride_fee),
       courierVellonFee: Number(company.courier_vellon_fee),
       courierPriorityFee: Number(company.courier_priority_fee),
       cancelVellonFee: Number(company.cancel_vellon_fee),
@@ -783,10 +852,7 @@ export async function updateCompany(
   taxRatePercent: number;
   taxLabel: string;
   timezone: string;
-  courierVellonFee: number;
-  courierPriorityFee: number;
-  cancelVellonFee: number;
-  },
+  } & FlatFees,
 ): Promise<ActionResult<{ companyId: string }>> {
   const owner = await requirePlatformOwner();
 
@@ -797,15 +863,8 @@ export async function updateCompany(
   if (input.baseFare < 0 || input.ratePerKm < 0)
     return { ok: false, error: "Fare values can't be negative." };
 
-  // Vellon's flat fees: numeric(6,2) >= 0 on the spoke; 100 is a typo guard.
-  for (const [feeName, v] of [
-    ["Courier fee", input.courierVellonFee],
-    ["Priority fee", input.courierPriorityFee],
-    ["Cancellation fee", input.cancelVellonFee],
-  ] as const) {
-    if (!Number.isFinite(v) || v < 0 || v > 100)
-      return { ok: false, error: `${feeName} must be between $0 and $100.` };
-  }
+  const feeError = validateFlatFees(input);
+  if (feeError) return { ok: false, error: feeError };
 
   // Each mirrors a database constraint, so the worst case is a 23514/23505 we
   // would otherwise surface as a raw Postgres string.
@@ -825,19 +884,21 @@ export async function updateCompany(
   const taxLabelError = validateTaxLabel(taxLabel);
   if (taxLabelError) return { ok: false, error: taxLabelError };
 
-  const zoneError = validateTimeZone(input.timezone);
-  if (zoneError) return { ok: false, error: zoneError };
-
   const spoke = await loadSpoke(slug);
   const mgcj = spokeSupabase(spoke);
 
-  const { data: before } = await mgcj
+  const { data: before, error: beforeErr } = await mgcj
     .from("companies")
     .select(
-      "name, slug, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone, courier_vellon_fee, courier_priority_fee, cancel_vellon_fee",
+      "name, slug, country, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone, vellon_ride_fee, courier_vellon_fee, courier_priority_fee, cancel_vellon_fee",
     )
     .eq("id", input.companyId)
     .maybeSingle();
+  if (beforeErr) return { ok: false, error: beforeErr.message };
+  if (!before) return { ok: false, error: "Company not found." };
+
+  const zoneError = validateTimeZone(input.timezone, before.country);
+  if (zoneError) return { ok: false, error: zoneError };
 
   const after = {
     name,
@@ -852,11 +913,7 @@ export async function updateCompany(
     tax_rate_percent: input.taxRatePercent,
     tax_label: taxLabel,
     timezone: input.timezone,
-    // Stamped on each ride at booking (courier, Priority) or read when a fee is
-    // charged (cancellation): an edit never reprices a booked trip.
-    courier_vellon_fee: Math.round(input.courierVellonFee * 100) / 100,
-    courier_priority_fee: Math.round(input.courierPriorityFee * 100) / 100,
-    cancel_vellon_fee: Math.round(input.cancelVellonFee * 100) / 100,
+    ...flatFeeColumns(input),
   };
 
   // Note what this does NOT do: renaming a company does not re-derive its slug or

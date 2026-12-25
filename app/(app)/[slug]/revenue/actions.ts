@@ -17,6 +17,8 @@ import { writeAudit } from "@/lib/audit";
 import { getPlatformSettings } from "@/app/(app)/[slug]/configuration/actions";
 import { buildInvoicePdf, type InvoiceAccountSection, type InvoiceTaxLine } from "@/lib/pdf/invoice";
 import { buildInvoiceEmailHtml } from "@/lib/email/invoiceEmail";
+import { documentMoney, sortCurrencies } from "@/lib/money";
+import { fetchCadRates, type CadRates } from "@/lib/fx";
 
 const RESEND_FROM_ADDRESS = "Vellon <billing@vellon.ca>";
 
@@ -42,6 +44,15 @@ function missingMigrationMsg(err: {
   return isMissingSchema(err)
     ? "Revenue needs four migrations applied, in order: 20260718_ride_completed_at.sql, 20260714_ops_revenue.sql, then 20260719_ride_fee_percent_snapshot.sql in the mgcj SQL editor (then NOTIFY pgrst, 'reload schema'), and 0002_invoices.sql in the vellon-ops hub SQL editor."
     : null;
+}
+
+// Every report row names its currency (mgcj 20261224010000). A row that does not
+// is refused: read as CAD, a US company's fees would be added to Canadian ones.
+function rowCurrency(v: unknown): string {
+  if (typeof v === "string" && /^[A-Z]{3}$/.test(v)) return v;
+  throw new Error(
+    "Revenue needs mgcj migration 20261224010000_ops_reports_by_currency.sql on this spoke.",
+  );
 }
 
 // Dispute costs live in their own table with their own migration — point at
@@ -77,6 +88,7 @@ type RevRow = {
   // on a spoke that predates it.
   booking_fee_total: number;
   booking_fee_rides: number;
+  currency: string;
 };
 
 // One row of ops_fee_breakdown (mgcj 20261208080000): company × month ×
@@ -105,6 +117,7 @@ type FeeBreakdownRow = {
   fee_returns: number;
   fee_returned: number; // pre-tax
   fee_tax_returned: number;
+  currency: string;
 };
 
 export type ServiceType = "ride" | "delivery";
@@ -128,12 +141,15 @@ export type ServiceFees = {
 export type RevenueSummary = {
   from: string;
   to: string;
+  /** What every amount below is in. */
+  currency: string;
   // Rides / deliveries split (mgcj 20261208080000). null = the spoke doesn't
   // have the report yet; cancellation fees are then missing from the totals.
   byService: Record<ServiceType, ServiceFees> | null;
   byCompanyService: {
     companyId: string;
     companyName: string;
+    currency: string; // the company's own, also when the amounts are converted
     ride: number;
     delivery: number;
     deliveries: number;
@@ -165,6 +181,7 @@ export type RevenueSummary = {
   byCompany: {
     companyId: string;
     companyName: string;
+    currency: string; // the company's own, also when the amounts are converted
     cardFee: number;
     cashFee: number;
     totalFee: number;
@@ -172,6 +189,22 @@ export type RevenueSummary = {
     fares: number;
   }[];
   byMonth: { month: string; cardFee: number; cashFee: number; totalFee: number }[];
+};
+
+export type Revenue = {
+  /** Currencies with activity in the range. CAD is always listed, first. */
+  currencies: string[];
+  /** One summary per currency, exact, never converted. */
+  byCurrency: Record<string, RevenueSummary>;
+  /**
+   * Everything together in CAD. With only Canadian companies it IS the CAD
+   * summary. Otherwise foreign months are converted at Bank of Canada rates, so
+   * it is approximate; null when the rates could not be read.
+   */
+  combined: RevenueSummary | null;
+  /** Rates behind `combined`, CAD per unit, newest month. Empty = nothing converted. */
+  rates: { currency: string; rate: number }[];
+  ratesError: string | null;
 };
 
 // Turns a gate refusal into the same { ok: false } shape every caller already
@@ -201,11 +234,12 @@ async function fetchRevRows(
     fee_tax_total: Number(r.fee_tax_total ?? 0),
     booking_fee_total: Number(r.booking_fee_total ?? 0),
     booking_fee_rides: Number(r.booking_fee_rides ?? 0),
+    currency: rowCurrency(r.currency),
   }));
 }
 
 // Vellon's fee returned to a company (mgcj 20261013010000), one row per
-// company × month OF THE RETURN. `fee` excludes the tax; `tax` is the GST/HST
+// company × currency × month OF THE RETURN. `fee` excludes the tax; `tax` is the GST/HST
 // that went back with it. Read by both the revenue rollup and the invoice
 // generator so the screen and the document cannot bucket a return differently.
 // A spoke that predates the migration has no such column and no returns.
@@ -216,6 +250,7 @@ type FeeReturn = {
   fee: number;
   tax: number;
   count: number;
+  currency: string;
 };
 
 async function fetchFeeReturns(
@@ -226,7 +261,7 @@ async function fetchFeeReturns(
   const { data, error } = await spokeSupabase(spoke)
     .from("rides")
     .select(
-      "company_id, application_fee_returned_at, application_fee_returned_cents, application_fee_tax_returned_cents, companies(name)",
+      "company_id, application_fee_returned_at, application_fee_returned_cents, application_fee_tax_returned_cents, currency, companies(name)",
     )
     .gte("application_fee_returned_at", fromISO)
     .lt("application_fee_returned_at", toISO)
@@ -239,18 +274,20 @@ async function fetchFeeReturns(
       throw new Error(
         "Revenue needs mgcj migration 20261208070000_ride_is_demo.sql on this spoke.",
       );
+    if (/currency/.test(error.message)) rowCurrency(null); // throws, naming the migration
     if (error.code === "42703" || isMissingSchema(error)) return [];
     throw new Error(error.message);
   }
   const out = new Map<string, FeeReturn>();
   for (const r of data ?? []) {
     const month = `${String(r.application_fee_returned_at).slice(0, 7)}-01`;
-    const key = `${r.company_id}|${month}`;
+    const currency = rowCurrency(r.currency);
+    const key = `${r.company_id}|${currency}|${month}`;
     // supabase-js types a to-one embed as an array; at runtime it is one object.
     const co = r.companies as unknown as { name: string } | { name: string }[] | null;
     const companyName = (Array.isArray(co) ? co[0]?.name : co?.name) ?? "Unknown company";
     const e =
-      out.get(key) ?? { companyId: r.company_id, companyName, month, fee: 0, tax: 0, count: 0 };
+      out.get(key) ?? { companyId: r.company_id, companyName, month, fee: 0, tax: 0, count: 0, currency };
     const total = Number(r.application_fee_returned_cents ?? 0);
     const tax = Number(r.application_fee_tax_returned_cents ?? 0);
     e.fee += (total - tax) / 100;
@@ -296,6 +333,7 @@ async function fetchFeeBreakdown(
     fee_returns: num(r.fee_returns),
     fee_returned: num(r.fee_returned),
     fee_tax_returned: num(r.fee_tax_returned),
+    currency: rowCurrency(r.currency),
   }));
 }
 
@@ -329,230 +367,333 @@ function monthBounds(month: string): { start: string; next: string; first: strin
   };
 }
 
+// One set of report rows, all in `currency`, reduced to the screen's figures.
+// nativeCurrency is the company's own: the same, unless the rows were converted.
+type Native<T> = T & { nativeCurrency: string };
+type RevenueInput = {
+  rows: Native<RevRow>[];
+  returns: Native<FeeReturn>[];
+  breakdown: Native<FeeBreakdownRow>[] | null;
+};
+
+function summarizeRevenue(
+  { rows, returns, breakdown }: RevenueInput,
+  currency: string,
+  input: { fromISO: string; toISO: string },
+): RevenueSummary {
+  const totals = {
+    fares: 0, fee: 0, cardFee: 0, cashFee: 0, accountFee: 0, refunds: 0, rides: 0,
+    feeTax: 0, cardFeeTax: 0, cashFeeTax: 0, feeReturned: 0,
+    cancelFee: 0, cancels: 0,
+  };
+  const companies = new Map<string, RevenueSummary["byCompany"][number]>();
+  const months = new Map<string, RevenueSummary["byMonth"][number]>();
+
+  for (const r of rows) {
+    const isCard = r.payment_method === "card";
+    // Net Vellon's realized refund loss out of the fee. Refunds are card-only
+    // (refund_total is 0 on cash rows), so this only ever reduces card fees —
+    // cardFee + cashFee still equals totalFee. Cash booking fees are Vellon's
+    // revenue too (0 on card rows).
+    const netFee = r.fee_total + r.booking_fee_total - r.refund_total;
+    totals.fares += r.fares_total;
+    totals.fee += netFee;
+    totals.refunds += r.refund_total;
+    totals.rides += r.ride_count;
+    totals.feeTax += r.fee_tax_total;
+    if (isCard) {
+      totals.cardFee += netFee;
+      totals.cardFeeTax += r.fee_tax_total;
+    } else {
+      // Cash and account rides: both billed on the monthly document.
+      totals.cashFee += netFee;
+      totals.cashFeeTax += r.fee_tax_total;
+      if (r.payment_method === "account") totals.accountFee += netFee;
+    }
+
+    const c =
+      companies.get(r.company_id) ??
+      {
+        companyId: r.company_id,
+        companyName: r.company_name,
+        currency: r.nativeCurrency,
+        cardFee: 0,
+        cashFee: 0,
+        totalFee: 0,
+        rides: 0,
+        fares: 0,
+      };
+    c.totalFee += netFee;
+    c.rides += r.ride_count;
+    c.fares += r.fares_total;
+    if (isCard) c.cardFee += netFee;
+    else c.cashFee += netFee;
+    companies.set(r.company_id, c);
+
+    const mo =
+      months.get(r.month) ??
+      { month: r.month, cardFee: 0, cashFee: 0, totalFee: 0 };
+    mo.totalFee += netFee;
+    if (isCard) mo.cardFee += netFee;
+    else mo.cashFee += netFee;
+    months.set(r.month, mo);
+  }
+
+  // Returned fees come off in the month of the RETURN, not the ride's — the
+  // same month the company's document shows them. A month can therefore go
+  // negative (a return with no card rides beside it); that is the truth.
+  for (const f of returns) {
+    totals.fee -= f.fee;
+    totals.cardFee -= f.fee;
+    totals.feeReturned += f.fee;
+    totals.feeTax -= f.tax;
+    totals.cardFeeTax -= f.tax;
+    // A company with a return and no rides in the range still gets a row, or
+    // the table would stop adding up to the tiles.
+    const c =
+      companies.get(f.companyId) ??
+      {
+        companyId: f.companyId,
+        companyName: f.companyName,
+        currency: f.nativeCurrency,
+        cardFee: 0,
+        cashFee: 0,
+        totalFee: 0,
+        rides: 0,
+        fares: 0,
+      };
+    c.totalFee -= f.fee;
+    c.cardFee -= f.fee;
+    companies.set(f.companyId, c);
+    const mo =
+      months.get(f.month) ??
+      { month: f.month, cardFee: 0, cashFee: 0, totalFee: 0 };
+    mo.totalFee -= f.fee;
+    mo.cardFee -= f.fee;
+    months.set(f.month, mo);
+  }
+
+  // Charged cancellation fees: card, Vellon's flat fee, in the company's
+  // month of the cancellation. Not in ops_revenue, so added here.
+  const emptyService = (): ServiceFees => ({
+    trips: 0, percentFee: 0, flatFee: 0, priorityFee: 0, priorityTrips: 0,
+    returned: 0, kept: 0, cancels: 0, cancelFee: 0, feeReturned: 0, total: 0,
+  });
+  const byService: Record<ServiceType, ServiceFees> = {
+    ride: emptyService(),
+    delivery: emptyService(),
+  };
+  const companyService = new Map<string, RevenueSummary["byCompanyService"][number]>();
+  for (const b of breakdown ?? []) {
+    if (b.cancel_fee !== 0 || b.cancel_fee_tax !== 0) {
+      totals.fee += b.cancel_fee;
+      totals.cardFee += b.cancel_fee;
+      totals.cancelFee += b.cancel_fee;
+      totals.feeTax += b.cancel_fee_tax;
+      totals.cardFeeTax += b.cancel_fee_tax;
+      const c =
+        companies.get(b.company_id) ??
+        {
+          companyId: b.company_id,
+          companyName: b.company_name,
+          currency: b.nativeCurrency,
+          cardFee: 0,
+          cashFee: 0,
+          totalFee: 0,
+          rides: 0,
+          fares: 0,
+        };
+      c.totalFee += b.cancel_fee;
+      c.cardFee += b.cancel_fee;
+      companies.set(b.company_id, c);
+      const mo =
+        months.get(b.month) ??
+        { month: b.month, cardFee: 0, cashFee: 0, totalFee: 0 };
+      mo.totalFee += b.cancel_fee;
+      mo.cardFee += b.cancel_fee;
+      months.set(b.month, mo);
+    }
+    totals.cancels += b.cancels;
+
+    const sv = byService[b.service_type];
+    sv.trips += b.trips;
+    sv.percentFee += b.percent_fee;
+    sv.flatFee += b.flat_fee;
+    sv.priorityFee += b.priority_fee;
+    sv.priorityTrips += b.priority_trips;
+    sv.returned += b.returned;
+    sv.kept += b.kept;
+    sv.cancels += b.cancels;
+    sv.cancelFee += b.cancel_fee;
+    sv.feeReturned += b.fee_returned;
+    const net = b.fee_total + b.cancel_fee - b.fee_returned;
+    sv.total += net;
+
+    const cs =
+      companyService.get(b.company_id) ??
+      { companyId: b.company_id, companyName: b.company_name, currency: b.nativeCurrency, ride: 0, delivery: 0, deliveries: 0 };
+    cs[b.service_type] += net;
+    if (b.service_type === "delivery") cs.deliveries += b.trips;
+    companyService.set(b.company_id, cs);
+  }
+
+  const fix = (n: number) => round2(n);
+  const fixService = (v: ServiceFees): ServiceFees => ({
+    ...v,
+    percentFee: fix(v.percentFee),
+    flatFee: fix(v.flatFee),
+    priorityFee: fix(v.priorityFee),
+    cancelFee: fix(v.cancelFee),
+    feeReturned: fix(v.feeReturned),
+    total: fix(v.total),
+  });
+  return {
+    from: input.fromISO,
+    to: input.toISO,
+    currency,
+    byService: breakdown
+      ? { ride: fixService(byService.ride), delivery: fixService(byService.delivery) }
+      : null,
+    byCompanyService: [...companyService.values()]
+      .map((c) => ({ ...c, ride: fix(c.ride), delivery: fix(c.delivery) }))
+      .sort((a, b) => b.ride + b.delivery - (a.ride + a.delivery)),
+    totals: {
+      fares: fix(totals.fares),
+      fee: fix(totals.fee),
+      cardFee: fix(totals.cardFee),
+      cashFee: fix(totals.cashFee),
+      accountFee: fix(totals.accountFee),
+      refunds: fix(totals.refunds),
+      feeReturned: fix(totals.feeReturned),
+      cancelFee: fix(totals.cancelFee),
+      cancels: totals.cancels,
+      rides: totals.rides,
+      feeTax: fix(totals.feeTax),
+      cardFeeTax: fix(totals.cardFeeTax),
+      cashFeeTax: fix(totals.cashFeeTax),
+    },
+    byCompany: [...companies.values()]
+      .map((c) => ({
+        ...c,
+        cardFee: fix(c.cardFee),
+        cashFee: fix(c.cashFee),
+        totalFee: fix(c.totalFee),
+        fares: fix(c.fares),
+      }))
+      .sort((a, b) => b.totalFee - a.totalFee),
+    // Zero-filled across the full requested range so a month with no rides
+    // shows as an empty slot, not a gap the chart silently collapses.
+    byMonth: enumerateMonths(input.fromISO, input.toISO).map((month) => {
+      const m = months.get(month);
+      return {
+        month,
+        cardFee: fix(m?.cardFee ?? 0),
+        cashFee: fix(m?.cashFee ?? 0),
+        totalFee: fix(m?.totalFee ?? 0),
+      };
+    }),
+  };
+}
+
+// Every amount of every row to CAD at its own month's rate; counts and
+// percentages untouched. The three lists of money columns are the ones
+// summarizeRevenue reads.
+function toCad(all: RevenueInput, rates: CadRates): RevenueInput {
+  const rateOf = (currency: string, month: string): number => {
+    if (currency === "CAD") return 1;
+    const rate = rates.get(`${currency}|${month}`);
+    if (rate === undefined) throw new Error(`No ${currency} exchange rate for ${month}.`);
+    return rate;
+  };
+  const scale = <T extends { currency: string; month: string }>(
+    list: T[],
+    fields: (keyof T)[],
+  ): T[] =>
+    list.map((r) => {
+      const rate = rateOf(r.currency, r.month);
+      if (rate === 1) return r;
+      const out = { ...r, currency: "CAD" };
+      for (const f of fields) (out as Record<keyof T, unknown>)[f] = Number(r[f]) * rate;
+      return out;
+    });
+  return {
+    rows: scale(all.rows, [
+      "fares_total", "fee_total", "refund_total", "fee_tax_total", "booking_fee_total",
+    ]),
+    returns: scale(all.returns, ["fee", "tax"]),
+    breakdown:
+      all.breakdown &&
+      scale(all.breakdown, [
+        "fares_total", "fee_total", "percent_fee", "flat_fee", "priority_fee", "cancel_fee",
+        "cancel_fee_tax", "cancel_company_fee", "fee_returned", "fee_tax_returned",
+      ]),
+  };
+}
+
 export async function getRevenue(
   slug: string,
   input: {
   fromISO: string;
   toISO: string;
   },
-): Promise<{ ok: true; data: RevenueSummary } | { ok: false; error: string }> {
+): Promise<{ ok: true; data: Revenue } | { ok: false; error: string }> {
   await requirePlatformOwner();
   const spoke = await loadSpoke(slug);
   try {
-    const rows = await fetchRevRows(spoke, input.fromISO, input.toISO);
-
-    const totals = {
-      fares: 0, fee: 0, cardFee: 0, cashFee: 0, accountFee: 0, refunds: 0, rides: 0,
-      feeTax: 0, cardFeeTax: 0, cashFeeTax: 0, feeReturned: 0,
-      cancelFee: 0, cancels: 0,
+    const [rows, returns, breakdown] = await Promise.all([
+      fetchRevRows(spoke, input.fromISO, input.toISO),
+      fetchFeeReturns(spoke, input.fromISO, input.toISO),
+      fetchFeeBreakdown(spoke, input.fromISO, input.toISO),
+    ]);
+    const native = <T extends { currency: string }>(list: T[]): Native<T>[] =>
+      list.map((r) => ({ ...r, nativeCurrency: r.currency }));
+    const all: RevenueInput = {
+      rows: native(rows),
+      returns: native(returns),
+      breakdown: breakdown && native(breakdown),
     };
-    const companies = new Map<string, RevenueSummary["byCompany"][number]>();
-    const months = new Map<string, RevenueSummary["byMonth"][number]>();
 
-    for (const r of rows) {
-      const isCard = r.payment_method === "card";
-      // Net Vellon's realized refund loss out of the fee. Refunds are card-only
-      // (refund_total is 0 on cash rows), so this only ever reduces card fees —
-      // cardFee + cashFee still equals totalFee. Cash booking fees are Vellon's
-      // revenue too (0 on card rows).
-      const netFee = r.fee_total + r.booking_fee_total - r.refund_total;
-      totals.fares += r.fares_total;
-      totals.fee += netFee;
-      totals.refunds += r.refund_total;
-      totals.rides += r.ride_count;
-      totals.feeTax += r.fee_tax_total;
-      if (isCard) {
-        totals.cardFee += netFee;
-        totals.cardFeeTax += r.fee_tax_total;
-      } else {
-        // Cash and account rides: both billed on the monthly document.
-        totals.cashFee += netFee;
-        totals.cashFeeTax += r.fee_tax_total;
-        if (r.payment_method === "account") totals.accountFee += netFee;
-      }
-
-      const c =
-        companies.get(r.company_id) ??
+    const every = [...all.rows, ...all.returns, ...(all.breakdown ?? [])];
+    const currencies = sortCurrencies(["CAD", ...every.map((r) => r.currency)]);
+    const byCurrency: Record<string, RevenueSummary> = {};
+    for (const c of currencies) {
+      byCurrency[c] = summarizeRevenue(
         {
-          companyId: r.company_id,
-          companyName: r.company_name,
-          cardFee: 0,
-          cashFee: 0,
-          totalFee: 0,
-          rides: 0,
-          fares: 0,
-        };
-      c.totalFee += netFee;
-      c.rides += r.ride_count;
-      c.fares += r.fares_total;
-      if (isCard) c.cardFee += netFee;
-      else c.cashFee += netFee;
-      companies.set(r.company_id, c);
-
-      const mo =
-        months.get(r.month) ??
-        { month: r.month, cardFee: 0, cashFee: 0, totalFee: 0 };
-      mo.totalFee += netFee;
-      if (isCard) mo.cardFee += netFee;
-      else mo.cashFee += netFee;
-      months.set(r.month, mo);
-    }
-
-    // Returned fees come off in the month of the RETURN, not the ride's — the
-    // same month the company's document shows them. A month can therefore go
-    // negative (a return with no card rides beside it); that is the truth.
-    for (const f of await fetchFeeReturns(spoke, input.fromISO, input.toISO)) {
-      totals.fee -= f.fee;
-      totals.cardFee -= f.fee;
-      totals.feeReturned += f.fee;
-      totals.feeTax -= f.tax;
-      totals.cardFeeTax -= f.tax;
-      // A company with a return and no rides in the range still gets a row, or
-      // the table would stop adding up to the tiles.
-      const c =
-        companies.get(f.companyId) ??
-        {
-          companyId: f.companyId,
-          companyName: f.companyName,
-          cardFee: 0,
-          cashFee: 0,
-          totalFee: 0,
-          rides: 0,
-          fares: 0,
-        };
-      c.totalFee -= f.fee;
-      c.cardFee -= f.fee;
-      companies.set(f.companyId, c);
-      const mo =
-        months.get(f.month) ??
-        { month: f.month, cardFee: 0, cashFee: 0, totalFee: 0 };
-      mo.totalFee -= f.fee;
-      mo.cardFee -= f.fee;
-      months.set(f.month, mo);
-    }
-
-    // Charged cancellation fees: card, Vellon's flat fee, in the company's
-    // month of the cancellation. Not in ops_revenue, so added here.
-    const breakdown = await fetchFeeBreakdown(spoke, input.fromISO, input.toISO);
-    const emptyService = (): ServiceFees => ({
-      trips: 0, percentFee: 0, flatFee: 0, priorityFee: 0, priorityTrips: 0,
-      returned: 0, kept: 0, cancels: 0, cancelFee: 0, feeReturned: 0, total: 0,
-    });
-    const byService: Record<ServiceType, ServiceFees> = {
-      ride: emptyService(),
-      delivery: emptyService(),
-    };
-    const companyService = new Map<string, RevenueSummary["byCompanyService"][number]>();
-    for (const b of breakdown ?? []) {
-      if (b.cancel_fee !== 0 || b.cancel_fee_tax !== 0) {
-        totals.fee += b.cancel_fee;
-        totals.cardFee += b.cancel_fee;
-        totals.cancelFee += b.cancel_fee;
-        totals.feeTax += b.cancel_fee_tax;
-        totals.cardFeeTax += b.cancel_fee_tax;
-        const c =
-          companies.get(b.company_id) ??
-          {
-            companyId: b.company_id,
-            companyName: b.company_name,
-            cardFee: 0,
-            cashFee: 0,
-            totalFee: 0,
-            rides: 0,
-            fares: 0,
-          };
-        c.totalFee += b.cancel_fee;
-        c.cardFee += b.cancel_fee;
-        companies.set(b.company_id, c);
-        const mo =
-          months.get(b.month) ??
-          { month: b.month, cardFee: 0, cashFee: 0, totalFee: 0 };
-        mo.totalFee += b.cancel_fee;
-        mo.cardFee += b.cancel_fee;
-        months.set(b.month, mo);
-      }
-      totals.cancels += b.cancels;
-
-      const sv = byService[b.service_type];
-      sv.trips += b.trips;
-      sv.percentFee += b.percent_fee;
-      sv.flatFee += b.flat_fee;
-      sv.priorityFee += b.priority_fee;
-      sv.priorityTrips += b.priority_trips;
-      sv.returned += b.returned;
-      sv.kept += b.kept;
-      sv.cancels += b.cancels;
-      sv.cancelFee += b.cancel_fee;
-      sv.feeReturned += b.fee_returned;
-      const net = b.fee_total + b.cancel_fee - b.fee_returned;
-      sv.total += net;
-
-      const cs =
-        companyService.get(b.company_id) ??
-        { companyId: b.company_id, companyName: b.company_name, ride: 0, delivery: 0, deliveries: 0 };
-      cs[b.service_type] += net;
-      if (b.service_type === "delivery") cs.deliveries += b.trips;
-      companyService.set(b.company_id, cs);
-    }
-
-    const fix = (n: number) => round2(n);
-    const fixService = (v: ServiceFees): ServiceFees => ({
-      ...v,
-      percentFee: fix(v.percentFee),
-      flatFee: fix(v.flatFee),
-      priorityFee: fix(v.priorityFee),
-      cancelFee: fix(v.cancelFee),
-      feeReturned: fix(v.feeReturned),
-      total: fix(v.total),
-    });
-    return {
-      ok: true,
-      data: {
-        from: input.fromISO,
-        to: input.toISO,
-        byService: breakdown
-          ? { ride: fixService(byService.ride), delivery: fixService(byService.delivery) }
-          : null,
-        byCompanyService: [...companyService.values()]
-          .map((c) => ({ ...c, ride: fix(c.ride), delivery: fix(c.delivery) }))
-          .sort((a, b) => b.ride + b.delivery - (a.ride + a.delivery)),
-        totals: {
-          fares: fix(totals.fares),
-          fee: fix(totals.fee),
-          cardFee: fix(totals.cardFee),
-          cashFee: fix(totals.cashFee),
-          accountFee: fix(totals.accountFee),
-          refunds: fix(totals.refunds),
-          feeReturned: fix(totals.feeReturned),
-          cancelFee: fix(totals.cancelFee),
-          cancels: totals.cancels,
-          rides: totals.rides,
-          feeTax: fix(totals.feeTax),
-          cardFeeTax: fix(totals.cardFeeTax),
-          cashFeeTax: fix(totals.cashFeeTax),
+          rows: all.rows.filter((r) => r.currency === c),
+          returns: all.returns.filter((r) => r.currency === c),
+          breakdown: all.breakdown && all.breakdown.filter((r) => r.currency === c),
         },
-        byCompany: [...companies.values()]
-          .map((c) => ({
-            ...c,
-            cardFee: fix(c.cardFee),
-            cashFee: fix(c.cashFee),
-            totalFee: fix(c.totalFee),
-            fares: fix(c.fares),
-          }))
-          .sort((a, b) => b.totalFee - a.totalFee),
-        // Zero-filled across the full requested range so a month with no rides
-        // shows as an empty slot, not a gap the chart silently collapses.
-        byMonth: enumerateMonths(input.fromISO, input.toISO).map((month) => {
-          const m = months.get(month);
-          return {
-            month,
-            cardFee: fix(m?.cardFee ?? 0),
-            cashFee: fix(m?.cashFee ?? 0),
-            totalFee: fix(m?.totalFee ?? 0),
-          };
-        }),
-      },
-    };
+        c,
+        input,
+      );
+    }
+
+    const foreign = currencies.filter((c) => c !== "CAD");
+    if (foreign.length === 0) {
+      return {
+        ok: true,
+        data: { currencies, byCurrency, combined: byCurrency.CAD, rates: [], ratesError: null },
+      };
+    }
+    // A failed rate lookup costs the combined view only; the exact per-currency
+    // figures are still shown.
+    let combined: RevenueSummary | null = null;
+    let rates: Revenue["rates"] = [];
+    let ratesError: string | null = null;
+    try {
+      const months = [
+        ...new Set(every.filter((r) => r.currency !== "CAD").map((r) => r.month)),
+      ].sort();
+      const cad = await fetchCadRates(foreign, months);
+      combined = summarizeRevenue(toCad(all, cad), "CAD", input);
+      rates = foreign.map((currency) => ({
+        currency,
+        rate: cad.get(`${currency}|${months[months.length - 1]}`)!,
+      }));
+    } catch (e) {
+      ratesError = (e as Error).message;
+    }
+    return { ok: true, data: { currencies, byCurrency, combined, rates, ratesError } };
   } catch (e) {
     return { ok: false, error: (e as Error).message };
   }
@@ -608,8 +749,9 @@ type ReconRow = {
   company_name: string;
   settlement_route: string;
   ride_count: number;
-  transfer_total: number; // dollars
+  transfer_total: number; // major units of `currency`
   fares_total: number;
+  currency: string;
 };
 
 export type SettlementReconciliation = {
@@ -650,6 +792,93 @@ const emptyState = (): SettlementReconciliation["byState"] => ({
   other: { amount: 0, rides: 0 },
 });
 
+/** Keyed by currency, CAD first. This is the companies' money: never converted or summed. */
+export type SettlementByCurrency = Record<string, SettlementReconciliation>;
+
+// One currency's rows folded into states, companies and routes.
+function summarizeSettlement(
+  rows: ReconRow[],
+  input: { fromISO: string; toISO: string },
+): SettlementReconciliation {
+  const byState = emptyState();
+  const byRoute = new Map<string, SettlementReconciliation["byRoute"][number]>();
+  const companies = new Map<string, SettlementReconciliation["byCompany"][number]>();
+  let totalTransferred = 0;
+  let totalRides = 0;
+
+  for (const r of rows) {
+    const state = stateOf(r.settlement_route);
+    byState[state].amount = round2(byState[state].amount + r.transfer_total);
+    byState[state].rides += r.ride_count;
+    totalTransferred = round2(totalTransferred + r.transfer_total);
+    totalRides += r.ride_count;
+
+    const rt =
+      byRoute.get(r.settlement_route) ??
+      { route: r.settlement_route, state, amount: 0, rides: 0 };
+    rt.amount = round2(rt.amount + r.transfer_total);
+    rt.rides += r.ride_count;
+    byRoute.set(r.settlement_route, rt);
+
+    const c =
+      companies.get(r.company_id) ??
+      {
+        companyId: r.company_id,
+        companyName: r.company_name,
+        paidDrivers: 0,
+        paidCompanies: 0,
+        held: 0,
+        attention: 0,
+        other: 0,
+        total: 0,
+        rides: 0,
+      };
+    // Accumulate raw (unrounded) so the final round can't leave the columns
+    // failing to sum to the total.
+    if (state === "paid_drivers") c.paidDrivers += r.transfer_total;
+    else if (state === "paid_companies") c.paidCompanies += r.transfer_total;
+    else if (state === "held") c.held += r.transfer_total;
+    else if (state === "attention") c.attention += r.transfer_total;
+    // reversed / unsettled / other — clawed-back or never-transferred money;
+    // parked here so every dollar lands in exactly one column.
+    else c.other += r.transfer_total;
+    c.rides += r.ride_count;
+    companies.set(r.company_id, c);
+  }
+
+  // Round each column once, then define total as the sum of the rounded
+  // columns — guarantees the row (and footer) reconciles to the cent.
+  const byCompany = [...companies.values()].map((c) => {
+    const paidDrivers = round2(c.paidDrivers);
+    const paidCompanies = round2(c.paidCompanies);
+    const held = round2(c.held);
+    const attention = round2(c.attention);
+    const other = round2(c.other);
+    return {
+      companyId: c.companyId,
+      companyName: c.companyName,
+      paidDrivers,
+      paidCompanies,
+      held,
+      attention,
+      other,
+      total: round2(paidDrivers + paidCompanies + held + attention + other),
+      rides: c.rides,
+    };
+  });
+
+  return {
+    from: input.fromISO,
+    to: input.toISO,
+    byState,
+    totalTransferred: round2(totalTransferred),
+    totalRides,
+    attentionRides: byState.attention.rides,
+    byCompany: byCompany.sort((a, b) => b.total - a.total),
+    byRoute: [...byRoute.values()].sort((a, b) => b.amount - a.amount),
+  };
+}
+
 export async function getSettlementReconciliation(
   slug: string,
   input: {
@@ -657,13 +886,13 @@ export async function getSettlementReconciliation(
   toISO: string;
   },
 ): Promise<
-  { ok: true; data: SettlementReconciliation } | { ok: false; error: string }
+  { ok: true; data: SettlementByCurrency } | { ok: false; error: string }
 > {
   await requirePlatformOwner();
   const spoke = await loadSpoke(slug);
   try {
     const mgcj = spokeSupabase(spoke);
-    const { data, error } = await mgcj.rpc("ops_settlement_reconciliation", {
+    const { data: raw, error } = await mgcj.rpc("ops_settlement_reconciliation", {
       p_from: input.fromISO,
       p_to: input.toISO,
     });
@@ -674,95 +903,21 @@ export async function getSettlementReconciliation(
       return { ok: false, error: msg };
     }
 
-    const rows: ReconRow[] = (data ?? []).map((r: ReconRow) => ({
+    const rows: ReconRow[] = (raw ?? []).map((r: ReconRow) => ({
       company_id: r.company_id,
       company_name: r.company_name,
       settlement_route: r.settlement_route,
       ride_count: Number(r.ride_count),
       transfer_total: Number(r.transfer_total),
       fares_total: Number(r.fares_total),
+      currency: rowCurrency(r.currency),
     }));
 
-    const byState = emptyState();
-    const byRoute = new Map<string, SettlementReconciliation["byRoute"][number]>();
-    const companies = new Map<string, SettlementReconciliation["byCompany"][number]>();
-    let totalTransferred = 0;
-    let totalRides = 0;
-
-    for (const r of rows) {
-      const state = stateOf(r.settlement_route);
-      byState[state].amount = round2(byState[state].amount + r.transfer_total);
-      byState[state].rides += r.ride_count;
-      totalTransferred = round2(totalTransferred + r.transfer_total);
-      totalRides += r.ride_count;
-
-      const rt =
-        byRoute.get(r.settlement_route) ??
-        { route: r.settlement_route, state, amount: 0, rides: 0 };
-      rt.amount = round2(rt.amount + r.transfer_total);
-      rt.rides += r.ride_count;
-      byRoute.set(r.settlement_route, rt);
-
-      const c =
-        companies.get(r.company_id) ??
-        {
-          companyId: r.company_id,
-          companyName: r.company_name,
-          paidDrivers: 0,
-          paidCompanies: 0,
-          held: 0,
-          attention: 0,
-          other: 0,
-          total: 0,
-          rides: 0,
-        };
-      // Accumulate raw (unrounded) so the final round can't leave the columns
-      // failing to sum to the total.
-      if (state === "paid_drivers") c.paidDrivers += r.transfer_total;
-      else if (state === "paid_companies") c.paidCompanies += r.transfer_total;
-      else if (state === "held") c.held += r.transfer_total;
-      else if (state === "attention") c.attention += r.transfer_total;
-      // reversed / unsettled / other — clawed-back or never-transferred money;
-      // parked here so every dollar lands in exactly one column.
-      else c.other += r.transfer_total;
-      c.rides += r.ride_count;
-      companies.set(r.company_id, c);
-    }
-
-    // Round each column once, then define total as the sum of the rounded
-    // columns — guarantees the row (and footer) reconciles to the cent.
-    const byCompany = [...companies.values()].map((c) => {
-      const paidDrivers = round2(c.paidDrivers);
-      const paidCompanies = round2(c.paidCompanies);
-      const held = round2(c.held);
-      const attention = round2(c.attention);
-      const other = round2(c.other);
-      return {
-        companyId: c.companyId,
-        companyName: c.companyName,
-        paidDrivers,
-        paidCompanies,
-        held,
-        attention,
-        other,
-        total: round2(paidDrivers + paidCompanies + held + attention + other),
-        rides: c.rides,
-      };
-    });
-
-    return {
-      ok: true,
-      data: {
-        from: input.fromISO,
-        to: input.toISO,
-        byState,
-        totalTransferred: round2(totalTransferred),
-        totalRides,
-        attentionRides: byState.attention.rides,
-        byCompany: byCompany.sort((a, b) => b.total - a.total),
-        byRoute: [...byRoute.values()].sort((a, b) => b.amount - a.amount),
-      },
-    };
+    // Always at least CAD, so an empty range still says "no rides".
+    const data: SettlementByCurrency = {};
+    for (const c of sortCurrencies(["CAD", ...rows.map((r) => r.currency)]))
+      data[c] = summarizeSettlement(rows.filter((r) => r.currency === c), input);
+    return { ok: true, data };
   } catch (e) {
     return { ok: false, error: (e as Error).message };
   }
@@ -773,6 +928,8 @@ export type Invoice = {
   id: string;
   company_id: string;
   company_name: string;
+  // 0015_invoice_currency.sql. ISO 4217; every amount on the row is in it.
+  currency: string;
   period_month: string;
   cash_fares_total: number;
   fee_percent: number;
@@ -847,7 +1004,13 @@ export async function listInvoices(
   if (input.month) q = q.eq("period_month", monthBounds(input.month).first);
   const { data, error } = await q;
   if (error) return { ok: false, error: missingMigrationMsg(error) ?? error.message };
-  return { ok: true, data: (data ?? []) as Invoice[] };
+  const invoices = (data ?? []) as Invoice[];
+  if (invoices.some((i) => !i.currency))
+    return {
+      ok: false,
+      error: "Invoices need 0015_invoice_currency.sql applied to the vellon-ops hub.",
+    };
+  return { ok: true, data: invoices };
 }
 
 // Generate/refresh DRAFT cash invoices for a month from live mgcj data.
@@ -955,6 +1118,16 @@ async function computeInvoiceRows(
     string,
     { name: string; feePct: number; cash: Side; card: Side; account: Side }
   >();
+  // One document, one currency. A company's country is locked once it has a ride
+  // (mgcj 20261224010000), so two in a month means something is wrong: refuse.
+  const currencyBy = new Map<string, string>();
+  const mixed = (companyId: string, name: string, currency: string): string | null => {
+    const known = currencyBy.get(companyId);
+    if (known && known !== currency)
+      return `${name} has rides in both ${known} and ${currency} this month; one invoice cannot carry two currencies.`;
+    currencyBy.set(companyId, currency);
+    return null;
+  };
   const emptySide = (): Side => ({ fares: 0, fee: 0, tax: 0, rides: 0, bookingFee: 0, bookingRides: 0 });
   for (const r of rows) {
     const side =
@@ -967,6 +1140,8 @@ async function computeInvoiceRows(
       // invoice silently, which is how account rides went missing (#41).
       return { ok: false, error: `Unknown payment method "${r.payment_method}" on ${r.company_name}'s rides; the invoice cannot be computed.` };
     }
+    const clash = mixed(r.company_id, r.company_name, r.currency);
+    if (clash) return { ok: false, error: clash };
     const e =
       perCompany.get(r.company_id) ??
       {
@@ -1008,9 +1183,17 @@ async function computeInvoiceRows(
     }
     for (const r of (cr ?? []) as {
       company_id: string; statements: number; credit_total: number; credit_tax_total: number | null;
+      currency: string;
     }[]) {
       const total = round2(Number(r.credit_total));
       if (!(total > 0)) continue;
+      let clash: string | null;
+      try {
+        clash = mixed(r.company_id, perCompany.get(r.company_id)?.name ?? "A company", rowCurrency(r.currency));
+      } catch (e) {
+        return { ok: false, error: (e as Error).message };
+      }
+      if (clash) return { ok: false, error: clash };
       const tax = round2(Number(r.credit_tax_total ?? 0));
       credits.set(r.company_id, { amount: round2(total - tax), tax, count: Number(r.statements) });
     }
@@ -1025,6 +1208,10 @@ async function computeInvoiceRows(
   } catch (e) {
     return { ok: false, error: (e as Error).message };
   }
+  for (const f of returns) {
+    const clash = mixed(f.companyId, f.companyName, f.currency);
+    if (clash) return { ok: false, error: clash };
+  }
   const returnedBy = new Map(returns.map((f) => [f.companyId, f]));
 
   // Charged cancellation fees in the month (mgcj ops_fee_breakdown, company's
@@ -1038,6 +1225,8 @@ async function computeInvoiceRows(
   const cancelsBy = new Map<string, { name: string; fee: number; tax: number; count: number }>();
   for (const b of breakdown ?? []) {
     if (b.cancels <= 0 || b.month !== first) continue;
+    const clash = mixed(b.company_id, b.company_name, b.currency);
+    if (clash) return { ok: false, error: clash };
     const c = cancelsBy.get(b.company_id) ?? { name: b.company_name, fee: 0, tax: 0, count: 0 };
     c.fee += b.cancel_fee;
     c.tax += b.cancel_fee_tax;
@@ -1148,6 +1337,8 @@ async function computeInvoiceRows(
         project_slug: spoke.slug,
         company_id: companyId,
         company_name: e.name,
+        // Set by whichever source put the company on this list.
+        currency: currencyBy.get(companyId)!,
         period_month: first,
         cash_fares_total: round2(e.cash.fares),
         fee_percent: e.feePct,
@@ -1234,6 +1425,7 @@ type BuiltInvoicePdf = {
   pdfPath: string;
   invoiceNumber: string;
   companyName: string;
+  currency: string;
   periodLabel: string;
   cashFaresTotal: number;
   feePercent: number;
@@ -1266,7 +1458,7 @@ async function buildAndStoreInvoicePdf(
   const { data: invoice, error: invErr } = await supabaseAdmin
     .from("invoices")
     .select(
-      "id, company_id, company_name, period_month, cash_fares_total, fee_percent, ride_count, amount_due, invoice_number, tax_label, tax_rate_percent, tax_amount, total_due, card_fares_total, card_fee_total, card_tax_amount, card_ride_count, card_fee_returned, card_tax_returned, card_fee_return_count, card_cancel_fee_total, card_cancel_fee_tax, card_cancel_count, cash_booking_fee_total, cash_booking_fee_count, account_fares_total, account_ride_count, account_fee_total, account_booking_fee_total, account_booking_fee_count, account_card_processing_credit, account_card_processing_count",
+      "id, company_id, company_name, currency, period_month, cash_fares_total, fee_percent, ride_count, amount_due, invoice_number, tax_label, tax_rate_percent, tax_amount, total_due, card_fares_total, card_fee_total, card_tax_amount, card_ride_count, card_fee_returned, card_tax_returned, card_fee_return_count, card_cancel_fee_total, card_cancel_fee_tax, card_cancel_count, cash_booking_fee_total, cash_booking_fee_count, account_fares_total, account_ride_count, account_fee_total, account_booking_fee_total, account_booking_fee_count, account_card_processing_credit, account_card_processing_count",
     )
     .eq("id", invoiceId)
     .maybeSingle();
@@ -1305,6 +1497,7 @@ type InvoicePdfRow = Pick<
   Invoice,
   | "company_id"
   | "company_name"
+  | "currency"
   | "period_month"
   | "cash_fares_total"
   | "fee_percent"
@@ -1456,7 +1649,13 @@ async function renderInvoicePdf(
   const processingCredit =
     creditAmount > 0 ? { amount: creditAmount, count: invoice.account_card_processing_count ?? 0 } : null;
 
+  // Vellon's payment instructions are Canadian (Interac e-Transfer). How a
+  // foreign company pays is not decided, so its document says nothing.
+  const paymentInstructions =
+    invoice.currency === "CAD" ? settingsRes.data.paymentInstructions : null;
+
   const pdfBytes = await buildInvoicePdf({
+    currency: invoice.currency,
     invoiceNumber,
     periodLabel,
     issueDate,
@@ -1473,7 +1672,7 @@ async function renderInvoicePdf(
     tax,
     card,
     totalDue,
-    vellon: settingsRes.data,
+    vellon: { ...settingsRes.data, paymentInstructions },
     preview: preview ?? null,
   });
 
@@ -1483,6 +1682,7 @@ async function renderInvoicePdf(
       pdfBytes,
       invoiceNumber,
       companyName: invoice.company_name,
+      currency: invoice.currency,
       periodLabel,
       cashFaresTotal: Number(invoice.cash_fares_total),
       feePercent: Number(invoice.fee_percent),
@@ -1493,7 +1693,7 @@ async function renderInvoicePdf(
       processingCredit,
       tax,
       totalDue,
-      paymentInstructions: settingsRes.data.paymentInstructions,
+      paymentInstructions,
       mailingAddress: settingsRes.data.mailingAddress,
       billingEmail: company?.billing_email ?? null,
     },
@@ -1574,6 +1774,21 @@ export async function sendInvoice(
     throw e;
   }
 
+  // A foreign company has no way to pay an invoice yet, so none is sent. Lift
+  // this together with the collection method (company-fee-collection design).
+  const { data: head, error: headErr } = await supabaseAdmin
+    .from("invoices")
+    .select("currency")
+    .eq("id", input.id)
+    .maybeSingle();
+  if (headErr) return { ok: false, error: headErr.message };
+  if (!head) return { ok: false, error: "Invoice not found." };
+  if (head.currency !== "CAD")
+    return {
+      ok: false,
+      error: `This invoice is in ${head.currency}. Sending is blocked until there is a way for a company outside Canada to pay it. You can still preview it.`,
+    };
+
   const built = await buildAndStoreInvoicePdf(spoke, input.id);
   if (!built.ok) return built;
   const {
@@ -1581,6 +1796,7 @@ export async function sendInvoice(
     pdfPath,
     invoiceNumber,
     companyName,
+    currency,
     periodLabel,
     cashFaresTotal,
     feePercent,
@@ -1616,8 +1832,9 @@ export async function sendInvoice(
       to: billingEmail,
       // The headline figure is what they owe (fee + tax), matching the PDF's
       // "Amount due". amountDue alone would understate it on a taxed invoice.
-      subject: `Your Vellon platform fee invoice for ${periodLabel} — $${totalDue.toFixed(2)} due`,
+      subject: `Your Vellon platform fee invoice for ${periodLabel} — ${documentMoney(currency)(totalDue)} due`,
       html: buildInvoiceEmailHtml({
+        currency,
         companyName,
         invoiceNumber,
         periodLabel,
@@ -2123,6 +2340,7 @@ const REFUND_ABSORBED_BY: Record<RefundReason, "driver_company" | "vellon"> = {
 export type RefundableRide = {
   id: string;
   companyName: string;
+  currency: string;
   driverName: string | null;
   passengerName: string | null;
   passengerPhone: string | null;
@@ -2183,7 +2401,7 @@ export async function searchRefundableRides(
     const { data: rides, error: rErr } = await mgcj
       .from("rides")
       .select(
-        "id, company_id, driver_id, passenger_id, completed_at, fare_final, payment_method, payment_status, stripe_payment_intent_id, stripe_dispute_id, refunded_amount_cents, settlement_route, stripe_charge_account_id, application_fee_cents, application_fee_tax_cents, application_fee_returned_at",
+        "id, company_id, driver_id, passenger_id, completed_at, fare_final, payment_method, payment_status, stripe_payment_intent_id, stripe_dispute_id, refunded_amount_cents, settlement_route, stripe_charge_account_id, application_fee_cents, application_fee_tax_cents, application_fee_returned_at, currency",
       )
       .in("passenger_id", [...passengerById.keys()])
       .eq("payment_method", "card")
@@ -2227,6 +2445,7 @@ export async function searchRefundableRides(
       return {
         id: r.id,
         companyName: companyNames.get(r.company_id) ?? "Unknown company",
+        currency: rowCurrency(r.currency),
         driverName: r.driver_id ? driverNames.get(r.driver_id) ?? null : null,
         passengerName: passenger?.name ?? null,
         passengerPhone: passenger?.phone ?? null,

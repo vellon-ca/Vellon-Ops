@@ -13,8 +13,9 @@ import {
   taxLinePreview,
   validateTaxLabel,
   TAX_LABEL_MAX,
-  COMPANY_TIMEZONES,
+  FLAT_FEES,
 } from "@/lib/companyIdentity";
+import { countryOf } from "@/lib/countries";
 
 const input =
   "w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-accent";
@@ -61,6 +62,9 @@ export function EditCompanyModal({
     };
   }, [companyId]);
 
+  const country = countryOf(company?.country);
+  const canadian = company?.country === "CA";
+
   function submit(f: FormData) {
     setError(null);
     startTransition(async () => {
@@ -78,9 +82,10 @@ export function EditCompanyModal({
         taxRatePercent: Number(f.get("taxRate")),
         taxLabel,
         timezone: String(f.get("timezone") || ""),
-        courierVellonFee: Number(f.get("courierFee")),
-        courierPriorityFee: Number(f.get("priorityFee")),
-        cancelVellonFee: Number(f.get("cancelFee")),
+        vellonRideFee: Number(f.get("vellonRideFee")),
+        courierVellonFee: Number(f.get("courierVellonFee")),
+        courierPriorityFee: Number(f.get("courierPriorityFee")),
+        cancelVellonFee: Number(f.get("cancelVellonFee")),
       });
       if (!res.ok) return setError(res.error);
       onSaved();
@@ -125,6 +130,16 @@ export function EditCompanyModal({
               <label className={label}>Company name</label>
               <input name="name" required defaultValue={company.name} className={input} />
             </div>
+            <div className="space-y-1.5">
+              <p className={label}>Country</p>
+              <p className="text-sm text-zinc-200">
+                {country?.name ?? company.country} · {company.currency}
+              </p>
+              <p className="text-xs text-zinc-500">
+                Set when the company was created. It fixes the currency and the Stripe
+                account, so it is not edited here.
+              </p>
+            </div>
             <div className="grid grid-cols-3 gap-3">
               <div className="space-y-1.5">
                 <label className={label}>Fee %</label>
@@ -161,51 +176,29 @@ export function EditCompanyModal({
               </div>
             </div>
             <fieldset className="space-y-1.5">
-              <legend className={label}>Vellon fees ($, before tax)</legend>
-              <div className="grid grid-cols-3 gap-3">
-                <div className="space-y-1">
-                  <span className="block text-xs text-zinc-500">Courier fee</span>
-                  <input
-                    name="courierFee"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    max="100"
-                    required
-                    defaultValue={company.courierVellonFee}
-                    className={input}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <span className="block text-xs text-zinc-500">Priority fee</span>
-                  <input
-                    name="priorityFee"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    max="100"
-                    required
-                    defaultValue={company.courierPriorityFee}
-                    className={input}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <span className="block text-xs text-zinc-500">Cancellation fee</span>
-                  <input
-                    name="cancelFee"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    max="100"
-                    required
-                    defaultValue={company.cancelVellonFee}
-                    className={input}
-                  />
-                </div>
+              <legend className={label}>
+                Vellon fees per trip ({company.currency}, before tax)
+              </legend>
+              <div className="grid grid-cols-2 gap-3">
+                {FLAT_FEES.map((fee) => (
+                  <div key={fee.key} className="space-y-1">
+                    <span className="block text-xs text-zinc-500">{fee.label}</span>
+                    <input
+                      name={fee.key}
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      max={fee.max}
+                      required
+                      defaultValue={company[fee.key]}
+                      className={input}
+                    />
+                  </div>
+                ))}
               </div>
               <p className="text-xs text-zinc-600">
-                Courier and Priority fees apply to deliveries booked from now on; the cancellation
-                fee to fees charged from now on. Booked trips keep their price.
+                Ride, courier and Priority fees apply to trips booked from now on; the
+                cancellation fee to fees charged from now on. Booked trips keep their price.
               </p>
             </fieldset>
             <div className="space-y-1.5">
@@ -216,7 +209,7 @@ export function EditCompanyModal({
                 defaultValue={company.timezone}
                 className={input}
               >
-                {COMPANY_TIMEZONES.map((z) => (
+                {(country?.timezones ?? []).map((z) => (
                   <option key={z.zone} value={z.zone}>
                     {z.label}
                   </option>
@@ -229,7 +222,9 @@ export function EditCompanyModal({
               </p>
             </div>
             <div className="space-y-1.5">
-              <label className={label}>HST number (optional)</label>
+              <label className={label}>
+                {canadian ? "HST number" : "Tax registration number"} (optional)
+              </label>
               <input name="hst" defaultValue={company.hstNumber ?? ""} className={input} />
             </div>
             <div className="space-y-1.5">
@@ -266,19 +261,25 @@ export function EditCompanyModal({
                 <span className="font-mono text-zinc-300">
                   {taxLinePreview(taxLabel, taxRate)}
                 </span>
-                . HST in NS/NB/NL/PEI/ON, GST in AB and the territories, and a
-                combined form like GST + PST elsewhere — whether a provincial tax
-                applies to taxi fares at all is a per-province judgement.
+                .
+                {canadian && (
+                  <>
+                    {" "}
+                    HST in NS/NB/NL/PEI/ON, GST in AB and the territories, and a
+                    combined form like GST + PST elsewhere — whether a provincial tax
+                    applies to taxi fares at all is a per-province judgement.
+                  </>
+                )}
               </p>
               <p className="text-xs text-zinc-500">
-                Nova Scotia is 14% (since 1 Apr 2025). The rate is frozen onto
+                {canadian && "Nova Scotia is 14% (since 1 Apr 2025). "}The rate is frozen onto
                 each ride at completion, so a change here only affects rides
                 completed after it — receipts already issued stay as they were.
                 {!company.hstNumber && (
                   <>
                     {" "}
                     <span className="text-amber-500">
-                      No HST number set, so receipts print no tax line at all and
+                      No {canadian ? "HST" : "tax registration"} number set, so receipts print no tax line at all and
                       this rate is unused.
                     </span>
                   </>

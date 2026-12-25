@@ -56,6 +56,11 @@ export type Overview = {
     mtdRides: number;
     prevFee: number;
     spark: { month: string; fee: number }[];
+    // Empty with only Canadian companies. Otherwise the exact fee per currency.
+    // The headline figures above are then everything converted to CAD
+    // (converted = true), or CAD alone if the rates could not be read.
+    perCurrency: { currency: string; fee: number }[];
+    converted: boolean;
     perCompany: Record<string, { fee: number; rides: number }>;
   };
   health: {
@@ -67,6 +72,7 @@ export type Overview = {
   portfolio: {
     companyId: string;
     name: string;
+    currency: string;
     onboardStatus: "needs_setup" | "cash_ready" | "fully_ready";
     stripeReady: boolean;
     mtdFee: number;
@@ -111,23 +117,37 @@ export async function getOverview(
     mtdRides: 0,
     prevFee: 0,
     spark: [],
+    perCurrency: [],
+    converted: false,
     perCompany: {},
   };
   if (revMonthRes.ok) {
-    revenue.mtdFee = revMonthRes.data.totals.fee;
-    revenue.mtdCard = revMonthRes.data.totals.cardFee;
-    revenue.mtdCash = revMonthRes.data.totals.cashFee;
-    revenue.mtdRides = revMonthRes.data.totals.rides;
-    for (const c of revMonthRes.data.byCompany)
-      revenue.perCompany[c.companyId] = { fee: c.totalFee, rides: c.rides };
-  }
-  if (revSixRes.ok) {
-    revenue.spark = revSixRes.data.byMonth.map((m) => ({
-      month: m.month,
-      fee: m.totalFee,
-    }));
-    const prev = revSixRes.data.byMonth.find((m) => m.month === lastMonthKey());
-    revenue.prevFee = prev?.totalFee ?? 0;
+    const { currencies, byCurrency, combined } = revMonthRes.data;
+    // One basis for both ranges, or the month-over-month arrow would compare a
+    // converted total with a CAD-only one.
+    const useCombined = !!combined && (!revSixRes.ok || !!revSixRes.data.combined);
+    const head = useCombined ? combined : byCurrency.CAD;
+    revenue.mtdFee = head.totals.fee;
+    revenue.mtdCard = head.totals.cardFee;
+    revenue.mtdCash = head.totals.cashFee;
+    revenue.mtdRides = head.totals.rides;
+    if (currencies.length > 1) {
+      revenue.converted = useCombined;
+      revenue.perCurrency = currencies.map((c) => ({
+        currency: c,
+        fee: byCurrency[c].totals.fee,
+      }));
+    }
+    // Each company's fee in its own currency.
+    for (const summary of Object.values(byCurrency))
+      for (const c of summary.byCompany)
+        revenue.perCompany[c.companyId] = { fee: c.totalFee, rides: c.rides };
+
+    if (revSixRes.ok) {
+      const six = useCombined ? revSixRes.data.combined! : revSixRes.data.byCurrency.CAD;
+      revenue.spark = six.byMonth.map((m) => ({ month: m.month, fee: m.totalFee }));
+      revenue.prevFee = six.byMonth.find((m) => m.month === lastMonthKey())?.totalFee ?? 0;
+    }
   }
 
   // ── Health rollup ──
@@ -162,6 +182,7 @@ export async function getOverview(
   const portfolio: Overview["portfolio"] = companies.map((c) => ({
     companyId: c.id,
     name: c.name,
+    currency: c.currency,
     onboardStatus: !c.adminName
       ? "needs_setup"
       : c.stripeOnboarded

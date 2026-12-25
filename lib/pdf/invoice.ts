@@ -1,5 +1,6 @@
 import "server-only";
 import { LineCapStyle, PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
+import { documentMoney } from "@/lib/money";
 
 // Hand-drawn PDF, same style as mgcj-app's send-ride-receipt Edge Function
 // (also pdf-lib) — kept consistent rather than introducing a second PDF
@@ -32,6 +33,8 @@ export type InvoiceTaxLine = { label: string; ratePercent: number | null; amount
 // GST/HST registration number, the recipient's name, terms of payment, and a
 // description of the service. Each has a line below; do not drop one.
 export type InvoicePdfInput = {
+  /** ISO 4217; every amount below is in it. */
+  currency: string;
   invoiceNumber: string;
   periodLabel: string; // e.g. "June 2026"
   issueDate: string; // pre-formatted, e.g. "July 18, 2026"
@@ -238,7 +241,7 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
 
   const taxText = (t: InvoiceTaxLine) =>
     t.ratePercent != null ? `${t.label} (${formatRate(t.ratePercent)}%)` : t.label;
-  const money = (n: number) => `$${n.toFixed(2)}`;
+  const money = documentMoney(input.currency);
   const row = (text: string, amount: string, strong = false) => {
     draw(text, left + 6, y, strong ? { size: 11 } : { size: 10, color: gray });
     draw(amount, right - 6, y, strong ? { size: 11, align: "right" } : { size: 10, color: gray, align: "right" });
@@ -384,7 +387,7 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
     y -= 6;
   }
   y -= 18;
-  draw("Amount due", left + 6, y, { size: 13, font: bold });
+  draw(input.currency === "CAD" ? "Amount due" : `Amount due (${input.currency})`, left + 6, y, { size: 13, font: bold });
   draw(money(input.totalDue), right - 6, y, { size: 13, font: bold, align: "right" });
 
   // Terms of payment (8-4). Card fees need none: they are already paid.
