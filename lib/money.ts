@@ -19,7 +19,7 @@ const DOCUMENT_SYMBOL: Record<string, string> = { CAD: "$", USD: "US$", GBP: "£
 export function documentMoney(currency: string): (amount: number) => string {
   const symbol = DOCUMENT_SYMBOL[currency];
   if (!symbol) throw new Error(`No invoice format for currency "${currency}".`);
-  return (n) => `${symbol}${n.toFixed(2)}`;
+  return (n) => `${n <= -0.005 ? "-" : ""}${symbol}${Math.abs(n).toFixed(2)}`;
 }
 
 /** CAD first, then alphabetical: the order every screen lists currencies in. */

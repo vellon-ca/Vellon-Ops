@@ -25,6 +25,8 @@ export function buildInvoiceEmailHtml(params: {
   /** Stripe's fee on business statements charged by card, given back (0012). PRE-TAX,
    *  already off amountDue (its tax already off `tax`). NULL = none. */
   processingCredit?: { amount: number; count: number } | null;
+  /** Corrections on the tab (0016), signed, PRE-TAX, already inside amountDue. NULL = none. */
+  corrections?: { amount: number; count: number } | null;
   /** NULL = no tax line, which is correct while Vellon is unregistered. */
   tax: { label: string; ratePercent: number | null; amount: number } | null;
   totalDue: number;
@@ -43,6 +45,7 @@ export function buildInvoiceEmailHtml(params: {
     bookingFees,
     account,
     processingCredit,
+    corrections,
     tax,
     totalDue,
     cashFaresTotal,
@@ -85,7 +88,7 @@ export function buildInvoiceEmailHtml(params: {
       </tr>
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Platform fee</td>
-        <td style="padding: 8px 0; font-size: 13px;">${feePercent}% — ${money(amountDue + (processingCredit?.amount ?? 0) - (bookingFees?.amount ?? 0) - accountTotal)}</td>
+        <td style="padding: 8px 0; font-size: 13px;">${feePercent}% — ${money(amountDue + (processingCredit?.amount ?? 0) - (corrections?.amount ?? 0) - (bookingFees?.amount ?? 0) - accountTotal)}</td>
       </tr>
       ${
         bookingFees
@@ -123,6 +126,15 @@ export function buildInvoiceEmailHtml(params: {
       <tr>
         <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Card processing on business statements</td>
         <td style="padding: 8px 0; font-size: 13px;">-${money(processingCredit.amount)} (${processingCredit.count} charge${processingCredit.count === 1 ? "" : "s"})</td>
+      </tr>`
+          : ""
+      }
+      ${
+        corrections
+          ? `
+      <tr>
+        <td style="padding: 8px 0; color: #6B7280; font-size: 13px;">Corrections</td>
+        <td style="padding: 8px 0; font-size: 13px;">${money(corrections.amount)} (${corrections.count})</td>
       </tr>`
           : ""
       }

@@ -19,6 +19,7 @@ import { buildInvoicePdf, type InvoiceAccountSection, type InvoiceTaxLine } from
 import { buildInvoiceEmailHtml } from "@/lib/email/invoiceEmail";
 import { documentMoney, sortCurrencies } from "@/lib/money";
 import { fetchCadRates, type CadRates } from "@/lib/fx";
+import { closeTabMonth, tabRpc, TabNotInstalled, type TabInvoice } from "@/lib/tab";
 
 const RESEND_FROM_ADDRESS = "Vellon <billing@vellon.ca>";
 
@@ -985,6 +986,10 @@ export type Invoice = {
   // is already off tax_amount. NULL = none.
   account_card_processing_credit: number | null;
   account_card_processing_count: number | null;
+  // 0016_invoice_corrections.sql. Corrections Vellon made on the tab this month,
+  // signed and PRE-TAX, INCLUDED in amount_due; their tax is in tax_amount. NULL = none.
+  correction_total: number | null;
+  correction_count: number | null;
 };
 
 export async function listInvoices(
@@ -1199,6 +1204,48 @@ async function computeInvoiceRows(
     }
   }
 
+  // ── The tab decides what is payable ───────────────────────────────────
+  // From the tab's first month on, cash rides, account rides and the card
+  // processing credit come from its lines, in whole cents, so the invoice and the
+  // tab cannot disagree. ops_revenue still supplies the card section, which is
+  // only stated. An earlier month (or a spoke without the tab) keeps the sums above.
+  const corrections = new Map<string, { amount: number; tax: number; count: number }>();
+  let tab: TabInvoice[] | null;
+  try {
+    tab = await tabRpc<TabInvoice[] | null>(spoke, "company_fee_invoice", { p_month: first });
+  } catch (e) {
+    if (!(e instanceof TabNotInstalled)) return { ok: false, error: (e as Error).message };
+    tab = null;
+  }
+  if (tab) {
+    for (const e of perCompany.values()) {
+      e.cash = emptySide();
+      e.account = emptySide();
+    }
+    credits.clear();
+    const side = (s: TabInvoice["account"]): Side => ({
+      fares: s.fares / 100, fee: s.fee / 100, tax: s.tax / 100, rides: s.rides,
+      bookingFee: s.booking / 100, bookingRides: s.booking_rides,
+    });
+    for (const t of tab) {
+      const clash = mixed(t.company_id, t.company_name, t.currency);
+      if (clash) return { ok: false, error: clash };
+      const e = perCompany.get(t.company_id) ?? {
+        name: t.company_name, feePct: 0, cash: emptySide(), card: emptySide(), account: emptySide(),
+      };
+      e.cash = side(t.cash);
+      e.account = side(t.account);
+      if (t.cash.rides > 0) e.feePct = t.cash.percent;
+      perCompany.set(t.company_id, e);
+      if (t.credit.count > 0)
+        credits.set(t.company_id, { amount: t.credit.amount / 100, tax: t.credit.tax / 100, count: t.credit.count });
+      if (t.correction.count > 0)
+        corrections.set(t.company_id, {
+          amount: t.correction.amount / 100, tax: t.correction.tax / 100, count: t.correction.count,
+        });
+    }
+  }
+
   // Fees returned during the month. A company with a return and no rides this
   // month still gets a document: the return is what it needs to adjust its
   // input tax credit by.
@@ -1273,6 +1320,7 @@ async function computeInvoiceRows(
     [...perCompany.values()].some((e) => e.cash.tax > 0 || e.card.tax > 0 || e.account.tax > 0) ||
     returns.some((f) => f.tax > 0) ||
     [...credits.values()].some((c) => c.tax > 0) ||
+    [...corrections.values()].some((c) => c.tax !== 0) ||
     [...cancelsBy.values()].some((c) => c.tax > 0);
   if (anyTax && !settingsRes.data.hstNumber && !opts.allowMissingHstNumber) {
     return {
@@ -1311,27 +1359,29 @@ async function computeInvoiceRows(
     .filter(
       ([companyId, e]) =>
         e.cash.fares > 0 || e.card.fares > 0 || e.account.fares > 0 || returnedBy.has(companyId)
-        || credits.has(companyId) || cancelsBy.has(companyId),
+        || credits.has(companyId) || cancelsBy.has(companyId) || corrections.has(companyId),
     )
     .map(([companyId, e]) => {
       const bookingFee = round2(e.cash.bookingFee);
       const accountFee = round2(e.account.fee);
       const accountBookingFee = round2(e.account.bookingFee);
       const credit = credits.get(companyId);
+      const corr = corrections.get(companyId);
       // Everything payable on this document, pre-tax: cash and account, less
       // the card processing credit's pre-tax part (what went to Stripe was
       // never Vellon's income).
       const fee = round2(
-        round2(e.cash.fee) + bookingFee + accountFee + accountBookingFee - (credit?.amount ?? 0),
+        round2(e.cash.fee) + bookingFee + accountFee + accountBookingFee - (credit?.amount ?? 0)
+          + (corr?.amount ?? 0),
       );
       // One payable tax line, covering cash and account alike, less the tax
       // inside the credit. Negative only on a credit-only month (a credit note).
-      const cashTax = round2(e.cash.tax + e.account.tax - (credit?.tax ?? 0));
+      const cashTax = round2(e.cash.tax + e.account.tax - (credit?.tax ?? 0) + (corr?.tax ?? 0));
       const cardTax = round2(e.card.tax);
       const ret = returnedBy.get(companyId);
       const cxl = cancelsBy.get(companyId);
       const taxed =
-        cashTax !== 0 || (credit?.tax ?? 0) > 0 || cardTax > 0 || (ret?.tax ?? 0) > 0 || (cxl?.tax ?? 0) > 0;
+        cashTax !== 0 || (credit?.tax ?? 0) > 0 || (corr?.tax ?? 0) !== 0 || cardTax > 0 || (ret?.tax ?? 0) > 0 || (cxl?.tax ?? 0) > 0;
       const t = taxed ? taxByCompany.get(companyId) : undefined;
       return {
         project_slug: spoke.slug,
@@ -1359,6 +1409,8 @@ async function computeInvoiceRows(
         account_booking_fee_count: e.account.bookingRides > 0 ? e.account.bookingRides : null,
         account_card_processing_credit: credit ? credit.amount : null,
         account_card_processing_count: credit ? credit.count : null,
+        correction_total: corr ? round2(corr.amount) : null,
+        correction_count: corr ? corr.count : null,
         // The label/rate print beside whichever section carries tax. The
         // company's current rate if it is readable, else a bare "Tax" line:
         // the AMOUNT is what was actually charged either way.
@@ -1381,7 +1433,37 @@ async function computeInvoiceRows(
       };
     });
 
+  // The last word: what is due must be the tab's own total, to the cent.
+  for (const t of tab ?? []) {
+    const due = out.find((r) => r.company_id === t.company_id)?.total_due ?? 0;
+    if (Math.round(due * 100) !== t.total)
+      return {
+        ok: false,
+        error: `${t.company_name}: the invoice comes to ${due.toFixed(2)} but the tab says ${(t.total / 100).toFixed(2)}. Nothing was generated.`,
+      };
+  }
+
   return { ok: true, first, rows: out };
+}
+
+// Closes the invoice's month on the tab, or says why it cannot go out.
+async function closeInvoiceMonth(
+  spoke: Spoke,
+  invoiceId: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const { data, error } = await supabaseAdmin
+    .from("invoices")
+    .select("company_id, period_month, amount_due, total_due")
+    .eq("id", invoiceId)
+    .eq("project_slug", spoke.slug)
+    .maybeSingle();
+  if (error) return { ok: false, error: error.message };
+  if (!data) return { ok: false, error: "Invoice not found." };
+  return closeTabMonth(spoke, {
+    company_id: data.company_id,
+    period_month: data.period_month,
+    due: Number(data.total_due ?? data.amount_due),
+  });
 }
 
 export async function updateInvoiceStatus(
@@ -1399,6 +1481,11 @@ export async function updateInvoiceStatus(
     const b = blocked(e);
     if (b) return b;
     throw e;
+  }
+  // Marking one sent or paid by hand is sending it: the month closes the same way.
+  if (input.status === "sent" || input.status === "paid") {
+    const closed = await closeInvoiceMonth(spoke, input.id);
+    if (!closed.ok) return closed;
   }
   const patch: Record<string, unknown> = { status: input.status };
   if (input.status === "sent") patch.sent_at = new Date().toISOString();
@@ -1438,6 +1525,8 @@ type BuiltInvoicePdf = {
   account: InvoiceAccountSection | null;
   /** Stripe's fee on business statements charged by card, given back. NULL = none. */
   processingCredit: { amount: number; count: number } | null;
+  /** Corrections made on the tab, signed, pre-tax, inside amountDue. NULL = none. */
+  corrections: { amount: number; count: number } | null;
   tax: InvoiceTaxLine | null;
   totalDue: number;
   paymentInstructions: string | null;
@@ -1458,7 +1547,7 @@ async function buildAndStoreInvoicePdf(
   const { data: invoice, error: invErr } = await supabaseAdmin
     .from("invoices")
     .select(
-      "id, company_id, company_name, currency, period_month, cash_fares_total, fee_percent, ride_count, amount_due, invoice_number, tax_label, tax_rate_percent, tax_amount, total_due, card_fares_total, card_fee_total, card_tax_amount, card_ride_count, card_fee_returned, card_tax_returned, card_fee_return_count, card_cancel_fee_total, card_cancel_fee_tax, card_cancel_count, cash_booking_fee_total, cash_booking_fee_count, account_fares_total, account_ride_count, account_fee_total, account_booking_fee_total, account_booking_fee_count, account_card_processing_credit, account_card_processing_count",
+      "id, company_id, company_name, currency, period_month, cash_fares_total, fee_percent, ride_count, amount_due, invoice_number, tax_label, tax_rate_percent, tax_amount, total_due, card_fares_total, card_fee_total, card_tax_amount, card_ride_count, card_fee_returned, card_tax_returned, card_fee_return_count, card_cancel_fee_total, card_cancel_fee_tax, card_cancel_count, cash_booking_fee_total, cash_booking_fee_count, account_fares_total, account_ride_count, account_fee_total, account_booking_fee_total, account_booking_fee_count, account_card_processing_credit, account_card_processing_count, correction_total, correction_count",
     )
     .eq("id", invoiceId)
     .maybeSingle();
@@ -1527,6 +1616,8 @@ type InvoicePdfRow = Pick<
   | "account_booking_fee_count"
   | "account_card_processing_credit"
   | "account_card_processing_count"
+  | "correction_total"
+  | "correction_count"
 > & { id?: string };
 
 // Row -> PDF bytes. Reads the company's billing details and platform settings;
@@ -1586,7 +1677,7 @@ async function renderInvoicePdf(
   const cashTaxAmount = invoice.tax_amount != null ? Number(invoice.tax_amount) : 0;
   // != 0, not > 0: a month with only a card processing credit is a credit note.
   const tax =
-    taxMeta && cashTaxAmount > 0 ? { ...taxMeta, amount: cashTaxAmount } : null;
+    taxMeta && cashTaxAmount !== 0 ? { ...taxMeta, amount: cashTaxAmount } : null;
   const cardRides = invoice.card_ride_count ?? 0;
   const returnCount = invoice.card_fee_return_count ?? 0;
   const cancelCount = invoice.card_cancel_count ?? 0;
@@ -1649,6 +1740,10 @@ async function renderInvoicePdf(
   const processingCredit =
     creditAmount > 0 ? { amount: creditAmount, count: invoice.account_card_processing_count ?? 0 } : null;
 
+  const correctionCount = invoice.correction_count ?? 0;
+  const corrections =
+    correctionCount > 0 ? { amount: Number(invoice.correction_total ?? 0), count: correctionCount } : null;
+
   // Vellon's payment instructions are Canadian (Interac e-Transfer). How a
   // foreign company pays is not decided, so its document says nothing.
   const paymentInstructions =
@@ -1669,6 +1764,7 @@ async function renderInvoicePdf(
     bookingFees,
     account,
     processingCredit,
+    corrections,
     tax,
     card,
     totalDue,
@@ -1691,6 +1787,7 @@ async function renderInvoicePdf(
       bookingFees,
       account,
       processingCredit,
+      corrections,
       tax,
       totalDue,
       paymentInstructions,
@@ -1805,6 +1902,7 @@ export async function sendInvoice(
     bookingFees,
     account,
     processingCredit,
+    corrections,
     tax,
     totalDue,
     paymentInstructions,
@@ -1819,6 +1917,11 @@ export async function sendInvoice(
         "Add a billing email for this company first (Companies → Edit) — or use Preview / Download PDF to send it manually.",
     };
   }
+
+  // Last thing before the email: after this the month can take no more lines. If
+  // the email then fails, sending again is safe; nothing can have changed.
+  const closed = await closeInvoiceMonth(spoke, input.id);
+  if (!closed.ok) return closed;
 
   const base64Pdf = Buffer.from(pdfBytes).toString("base64");
   const res = await fetch("https://api.resend.com/emails", {
@@ -1842,6 +1945,7 @@ export async function sendInvoice(
         bookingFees,
         account,
         processingCredit,
+        corrections,
         tax,
         totalDue,
         cashFaresTotal,

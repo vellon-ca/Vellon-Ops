@@ -102,6 +102,12 @@ export type InvoicePdfInput = {
    * off `tax`. Printed before the subtotal. NULL = no line.
    */
   processingCredit?: { amount: number; count: number } | null;
+  /**
+   * Corrections Vellon made on the tab this period (0016), signed, PRE-TAX and
+   * already inside amountDue; their tax is inside `tax`. Printed before the
+   * subtotal. NULL = no line.
+   */
+  corrections?: { amount: number; count: number } | null;
   /** amountDue + tax. Equals amountDue when there is no tax. */
   totalDue: number;
   vellon: {
@@ -123,7 +129,7 @@ export type InvoicePdfInput = {
 
 export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Array> {
   const doc = await PDFDocument.create();
-  const page = doc.addPage([612, 792]); // Letter
+  let page = doc.addPage([612, 792]); // Letter
 
   const regular = await doc.embedFont(StandardFonts.Helvetica);
   const bold = await doc.embedFont(StandardFonts.HelveticaBold);
@@ -159,6 +165,22 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
     page.drawRectangle({ x: 0, y: 768, width: 612, height: 24, color: rgb(0.75, 0.15, 0.15) });
     page.drawText(input.preview, { x: left, y: 776, size: 9, font: bold, color: rgb(1, 1, 1) });
   }
+
+  const footer = () => {
+    rule(62);
+    draw(`${vellonName} — monthly platform fee statement and invoice, Vellon Dispatch`, left, 50, {
+      size: 8,
+      color: gray,
+    });
+  };
+  // Starts a second page when a block of this height would reach the footer.
+  const room = (height: number) => {
+    if (y - height >= 72) return;
+    footer();
+    page = doc.addPage([612, 792]);
+    y = 742;
+    draw(`${input.invoiceNumber}, continued`, left, y, { size: 9, color: gray });
+  };
 
   // ── Header ──────────────────────────────────────────────────────────
   // The Vellon mark, drawn from vellon-webpage/src/app/icon.svg (64-unit box)
@@ -268,9 +290,10 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
     : 0;
   // amountDue is net of the processing credit (pre-tax); add it back here.
   const creditPre = input.processingCredit?.amount ?? 0;
+  const correctionPre = input.corrections?.amount ?? 0;
   row(
     `Platform fee (${input.feePercent}%)`,
-    money(input.amountDue + creditPre - bookingFee - accountPayable),
+    money(input.amountDue + creditPre - correctionPre - bookingFee - accountPayable),
   );
   if (input.bookingFees) {
     // Collected from passengers by the driver, on top of the fare; Vellon's.
@@ -284,6 +307,7 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
   // ── Account rides: billed by you to businesses; fee payable, like cash ──
   if (input.account && input.account.rideCount > 0) {
     const a = input.account;
+    room(80);
     y -= 26;
     draw("ACCOUNT RIDES (BILLED TO BUSINESSES)", left + 6, y, { size: 9, color: gray });
     y -= 18;
@@ -302,6 +326,7 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
 
   // ── Card fares: fee and its tax, already paid, so the section nets to 0 ──
   if (input.card && input.card.rideCount > 0) {
+    room(98);
     y -= 26;
     draw("CARD FARES", left + 6, y, { size: 9, color: gray });
     y -= 18;
@@ -327,6 +352,7 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
   // ── Cancellation fees: Vellon's flat fee, already paid, nets to 0 ─────
   const cxl = input.card?.cancellations;
   if (cxl && cxl.count > 0) {
+    room(80);
     y -= 26;
     draw("CARD CANCELLATION AND NO-SHOW FEES", left + 6, y, { size: 9, color: gray });
     y -= 18;
@@ -345,6 +371,7 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
   // ── Fees returned: a credit, already paid back ────────────────────────
   const returned = input.card?.returned;
   if (returned) {
+    room(80);
     y -= 26;
     draw("CARD FARES — FEE RETURNED TO YOU (CREDIT)", left + 6, y, { size: 9, color: gray });
     y -= 18;
@@ -360,6 +387,8 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
     );
   }
 
+  // The totals stay together: rule, up to four rows, the amount due, the terms.
+  room(22 + 18 * 5 + 6 + 16);
   y -= 22;
   rule(y, rgb(0.8, 0.8, 0.8));
 
@@ -377,13 +406,17 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
       `-${money(input.processingCredit.amount)}`,
     );
   }
+  if (input.corrections) {
+    y -= 18;
+    row(`Corrections (${input.corrections.count})`, money(input.corrections.amount));
+  }
   if (input.tax) {
     y -= 18;
     row("Subtotal", money(input.amountDue));
     y -= 18;
     row(taxText(input.tax), money(input.tax.amount));
     y -= 6;
-  } else if (input.processingCredit) {
+  } else if (input.processingCredit || input.corrections) {
     y -= 6;
   }
   y -= 18;
@@ -408,17 +441,15 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
 
   // ── Payment instructions — omitted entirely if not yet configured ─────
   if (input.vellon.paymentInstructions) {
+    const width = regular.widthOfTextAtSize(input.vellon.paymentInstructions, 10);
+    room(20 + 14 + 14 * Math.ceil((width * 1.1) / W));
     y -= 20;
     draw("PAYMENT INSTRUCTIONS", left, y, { size: 9, color: gray });
     y = drawWrapped(page, input.vellon.paymentInstructions, left, y - 14, W, regular, 10, black);
   }
 
   // ── Footer ────────────────────────────────────────────────────────────
-  rule(62);
-  draw(`${vellonName} — monthly platform fee statement and invoice, Vellon Dispatch`, left, 50, {
-    size: 8,
-    color: gray,
-  });
+  footer();
 
   return doc.save();
 }
