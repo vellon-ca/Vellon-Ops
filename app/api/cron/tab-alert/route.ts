@@ -4,7 +4,7 @@ import { assertEmailAllowed, loadSpoke } from "@/lib/connectors/spoke";
 import { tabRpc, type TabOverview } from "@/lib/tab";
 import { buildTabAlert } from "@/lib/email/tabAlertEmail";
 
-// Every morning (vercel.json, 11:00 UTC; the check itself runs at 09:30 on the
+// Every morning (Vercel Schedules, vercel.json, 11:00 UTC; the check itself runs at 09:30 on the
 // spoke). It runs HERE, not beside the check, so a check that never ran is
 // noticed too. Prod spokes only: Resend has no test mode.
 export const dynamic = "force-dynamic";
@@ -43,6 +43,8 @@ export async function GET(request: NextRequest) {
       console.error(`[tab-alert] ${slug}:`, e);
     }
   }
+  // So every run leaves a line in the log, not only the ones with a problem.
+  console.log("[tab-alert]", JSON.stringify(results));
   return NextResponse.json(results, { status: broken ? 500 : 200 });
 }
 
