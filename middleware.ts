@@ -42,7 +42,9 @@ export async function middleware(request: NextRequest) {
 
   const { pathname } = request.nextUrl;
   const isPublic =
-    pathname.startsWith("/login") || pathname.startsWith("/auth");
+    pathname.startsWith("/login") ||
+    pathname.startsWith("/auth") ||
+    pathname.startsWith("/api/cron/"); // checks CRON_SECRET itself
 
   if (!authed && !isPublic) {
     return NextResponse.redirect(new URL("/login", request.url));

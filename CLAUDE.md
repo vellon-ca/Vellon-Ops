@@ -47,6 +47,15 @@ Don't assume future spokes share mgcj's schema — the connector pattern exists 
   missing `create-staff-account` lets an admin mint a dispatcher who then cannot sign in at
   all.
 - **`companies/`** — read-only roster view of onboarded companies (`components/companies/CompaniesDashboard.tsx`).
+- **`tab/`** — the tab: what each company owes on cash and business-account rides. Lines live on the spoke
+  (mgcj `company_fee_ledger`, `20261226010000` + `20261226020000`); every amount is worked out in the database,
+  never here. Design: `mgcj-app/.claude/notes/company-fee-collection-design.md` §8.
+  - From the tab's first month, `computeInvoiceRows()` reads everything payable from it and refuses if the total
+    differs by a cent. Sending an invoice (or marking it sent/paid) closes the month, and is refused while the
+    company's tab does not match its rides.
+  - `app/api/cron/tab-alert` (`vercel.json`, daily) emails the platform owners while a problem is open or the
+    nightly check is late. Needs `CRON_SECRET` in Vercel; without it no alert goes out.
+  - Never raise SQLSTATE `40001` from a function called through PostgREST: it retries until it times out.
 - **`health/`** — system health checks against the mgcj project: pg_cron job status/failures, table bloat (`cron.job_run_details`/`net._http_response` — see the root CLAUDE.md's "Supabase DB size" note), and a set of ad hoc "detector" queries (`Detector` type) for data-consistency issues.
 - **`configuration/`** — `platform_settings` (legal name, business number, HST number, mailing address, payment instructions) — feeds directly into invoice PDFs, see below.
 

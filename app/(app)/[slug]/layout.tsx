@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
 import { requirePlatformOwner } from "@/lib/auth/guard";
 import { loadSpoke, SpokeError } from "@/lib/connectors/spoke";
+import { tabBadge } from "@/lib/tab";
 import { Sidebar } from "@/components/Sidebar";
 
 // Every route under this group is gated twice: the guard redirects to /login
@@ -31,6 +32,9 @@ export default async function AppLayout({
     throw e;
   }
 
+  // Never takes the console down with it: an unreachable spoke shows "!".
+  const badge = await tabBadge(spoke).catch(() => "!");
+
   return (
     <div className="flex min-h-screen">
       <Sidebar
@@ -38,6 +42,7 @@ export default async function AppLayout({
         slug={spoke.slug}
         projectName={spoke.name}
         environment={spoke.environment}
+        tabBadge={badge}
       />
       <main className="flex-1 overflow-y-auto">
         <div className="mx-auto max-w-6xl px-8 py-8">{children}</div>

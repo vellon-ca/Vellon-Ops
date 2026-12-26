@@ -9,6 +9,7 @@ const NAV = [
   { path: "companies", label: "Companies" },
   { path: "onboarding", label: "Onboarding" },
   { path: "revenue", label: "Revenue" },
+  { path: "tab", label: "The tab" },
   { path: "health", label: "DB / Ops health" },
   { path: "reports", label: "Reports" },
   { path: "configuration", label: "Configuration" },
@@ -19,11 +20,14 @@ export function Sidebar({
   slug,
   projectName,
   environment,
+  tabBadge,
 }: {
   email: string | null;
   slug: string;
   projectName: string;
   environment: "prod" | "dev";
+  /** Problems the last check of the tab found, "!" if it did not run, null if fine. */
+  tabBadge: string | null;
 }) {
   const pathname = usePathname();
   const isDev = environment !== "prod";
@@ -65,13 +69,21 @@ export function Sidebar({
               key={item.path}
               href={href}
               className={
-                "block rounded-md px-3 py-2 text-sm transition-colors " +
+                "flex items-center justify-between rounded-md px-3 py-2 text-sm transition-colors " +
                 (active
                   ? "bg-zinc-800 text-zinc-100"
                   : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200")
               }
             >
               {item.label}
+              {item.path === "tab" && tabBadge && (
+                <span
+                  aria-label={tabBadge === "!" ? "The nightly check did not run" : `${tabBadge} to look at`}
+                  className="min-w-5 rounded-full bg-red-600 px-1.5 text-center text-xs font-semibold text-white"
+                >
+                  {tabBadge}
+                </span>
+              )}
             </Link>
           );
         })}

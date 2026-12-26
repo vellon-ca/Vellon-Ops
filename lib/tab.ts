@@ -1,0 +1,173 @@
+import "server-only";
+import { supabaseAdmin } from "@/lib/supabase/admin";
+import { spokeSupabase, type Spoke } from "@/lib/connectors/spoke";
+
+// The tab: what each company owes Vellon on cash and business-account rides.
+// It lives on the spoke (mgcj 20261226010000 + 20261226020000), written only by
+// its company_fee_* functions. Every amount is a whole number of cents, and none
+// is worked out here: the database does it, and this file only passes it on.
+
+export type Parts = { fee: number; fee_tax: number; booking: number; booking_tax: number; total: number };
+
+export type TabProblem = {
+  company_id: string;
+  company_name: string;
+  currency: string;
+  time_zone: string;
+  problem: "no_fare" | "missing" | "wrong_amount" | "extra" | "credit_missing" | "credit_wrong";
+  ride_id: string | null;
+  statement_id: string | null;
+  line_id: string | null;
+  occurred_at: string | null;
+  paid_by: string | null;
+  account_name: string | null;
+  fare: number | null;
+  fee_percent: number | null;
+  tax_rate: number | null;
+  tab: number | null;
+  expected: number | null;
+  now: Parts | null;
+  want: Parts | null;
+};
+
+export type TabMonth = {
+  company_id: string;
+  company_name: string;
+  currency: string;
+  month: string; // 'YYYY-MM-01'
+  total: number;
+  lines: number;
+  closed: boolean;
+};
+
+export type TabRun = { ran_at: string; lines_checked: number; added: number; problems: number };
+
+export type TabOverview = {
+  /** null = the tab is switched off on this spoke. */
+  starts_on: string | null;
+  months: TabMonth[];
+  problems: TabProblem[];
+  runs: TabRun[];
+};
+
+export type TabLine = {
+  id: string;
+  kind: "ride" | "statement_credit" | "correction";
+  occurred_at: string;
+  source: "normal" | "automatic" | "person";
+  fare: number | null;
+  fee_percent: number | null;
+  tax_rate: number | null;
+  fee: number;
+  booking: number;
+  tax: number;
+  booking_with_tax: number;
+  total: number;
+  paid_by: string | null;
+  service: string | null;
+  no_booking_fee: boolean;
+  account_name: string | null;
+  reason: string | null;
+  created_by: string | null;
+  corrects_kind: string | null;
+  corrects_at: string | null;
+  corrected: boolean;
+};
+
+type InvoiceSide = { rides: number; fares: number; fee: number; booking: number; booking_rides: number; tax: number };
+export type TabInvoice = {
+  company_id: string;
+  company_name: string;
+  currency: string;
+  total: number;
+  cash: InvoiceSide & { percent: number };
+  account: InvoiceSide;
+  credit: { count: number; amount: number; tax: number };
+  correction: { count: number; amount: number; tax: number };
+};
+
+/** The spoke does not have the tab yet (its migrations are not applied). */
+export class TabNotInstalled extends Error {}
+
+export async function tabRpc<T>(spoke: Spoke, fn: string, args: Record<string, unknown> = {}): Promise<T> {
+  const { data, error } = await spokeSupabase(spoke).rpc(fn, args);
+  if (error) {
+    if (error.code === "PGRST202")
+      throw new TabNotInstalled(
+        `The tab is not on "${spoke.name}" yet: apply mgcj migrations 20261226010000 and 20261226020000 there.`,
+      );
+    throw new Error(error.message);
+  }
+  return data as T;
+}
+
+/** A nightly check later than this has not run. It runs every 24 hours. */
+export const CHECK_LATE_HOURS = 26;
+export const checkIsLate = (ranAt: string | undefined, now = Date.now()) =>
+  !ranAt || now - new Date(ranAt).getTime() > CHECK_LATE_HOURS * 3_600_000;
+
+/**
+ * The red mark in the menu: problems in the last check, or "!" when the check is
+ * late or cannot be read. null = nothing to show, including a spoke without the tab.
+ */
+export async function tabBadge(spoke: Spoke): Promise<string | null> {
+  const db = spokeSupabase(spoke);
+  const [settings, run] = await Promise.all([
+    db.from("company_fee_settings").select("starts_on").maybeSingle(),
+    db.from("company_fee_check_runs").select("ran_at, problems").order("ran_at", { ascending: false }).limit(1).maybeSingle(),
+  ]);
+  if (settings.error?.code === "PGRST205") return null;
+  if (settings.error || run.error) return "!";
+  if (!settings.data?.starts_on) return null;
+  if (checkIsLate(run.data?.ran_at)) return "!";
+  const n = (run.data?.problems as unknown[]).length;
+  return n > 0 ? String(n) : null;
+}
+
+/** Invoice status per `company|month`, from the hub. */
+export async function invoiceStates(spoke: Spoke): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabaseAdmin
+      .from("invoices")
+      .select("company_id, period_month, status")
+      .eq("project_slug", spoke.slug)
+      .order("id")
+      .range(from, from + 999);
+    if (error) throw new Error(error.message);
+    for (const i of data) out[`${i.company_id}|${i.period_month}`] = i.status;
+    if (data.length < 1000) return out;
+  }
+}
+
+/**
+ * A month is closed when its invoice goes out: after that no line can enter it.
+ * Refuses unless the invoice says exactly what the tab says and the company's
+ * whole tab matches its rides. Safe to call again.
+ */
+export async function closeTabMonth(
+  spoke: Spoke,
+  invoice: { company_id: string; period_month: string; due: number },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const dueCents = Math.round(invoice.due * 100);
+  const tabTotal = async (): Promise<number | null> => {
+    const rows = await tabRpc<TabInvoice[] | null>(spoke, "company_fee_invoice", { p_month: invoice.period_month });
+    return rows ? (rows.find((r) => r.company_id === invoice.company_id)?.total ?? 0) : null;
+  };
+  const stale = {
+    ok: false as const,
+    error: "The tab has changed since this draft was made. Generate the drafts again, then send.",
+  };
+  try {
+    const before = await tabTotal();
+    if (before === null) return { ok: true }; // a month before the tab started
+    if (before !== dueCents) return stale;
+    await tabRpc(spoke, "company_fee_close_month", { p_company: invoice.company_id, p_month: invoice.period_month });
+    // A line that got in between the two reads is in the closed month for good:
+    // the draft has to be made again.
+    return (await tabTotal()) === dueCents ? { ok: true } : stale;
+  } catch (e) {
+    if (e instanceof TabNotInstalled) return { ok: true };
+    return { ok: false, error: `${(e as Error).message}. See "The tab" for this company.` };
+  }
+}
