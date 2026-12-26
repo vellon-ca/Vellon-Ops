@@ -53,7 +53,7 @@ Don't assume future spokes share mgcj's schema — the connector pattern exists 
   - From the tab's first month, `computeInvoiceRows()` reads everything payable from it and refuses if the total
     differs by a cent. Sending an invoice (or marking it sent/paid) closes the month, and is refused while the
     company's tab does not match its rides.
-  - `app/api/cron/tab-alert` (`vercel.json`, daily) emails the platform owners while a problem is open or the
+  - `app/api/cron/tab-alert` (Vercel Schedules in `vercel.json`, daily; Cron Jobs is deprecated) emails the platform owners while a problem is open or the
     nightly check is late. Needs `CRON_SECRET` in Vercel; without it no alert goes out.
   - Never raise SQLSTATE `40001` from a function called through PostgREST: it retries until it times out.
 - **`health/`** — system health checks against the mgcj project: pg_cron job status/failures, table bloat (`cron.job_run_details`/`net._http_response` — see the root CLAUDE.md's "Supabase DB size" note), and a set of ad hoc "detector" queries (`Detector` type) for data-consistency issues.

@@ -1,4 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "crons": [{ "path": "/api/cron/tab-alert", "schedule": "0 11 * * *" }]
+  "schedules": {
+    "tab-alert": { "schedule": "0 11 * * *", "path": "/api/cron/tab-alert", "requestMethod": "GET" }
+  }
 }
