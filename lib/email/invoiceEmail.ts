@@ -179,3 +179,54 @@ export function buildInvoiceEmailHtml(params: {
 function formatRate(percent: number): string {
   return String(Number(percent.toFixed(2)));
 }
+
+const esc = (s: string) =>
+  s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+/**
+ * For a month on the tab: says what is paid and what is left. Wording approved by Victor
+ * (billing canvas, artboards 13 and 14); same look as mgcj _shared/companyFeeEmail.ts.
+ */
+export function buildTabInvoiceEmail(p: {
+  currency: string;
+  periodLabel: string;
+  /** Fees with tax, before payments. */
+  total: number;
+  left: number;
+  payments: { label: string; amount: number }[];
+  hasCard: boolean;
+  paymentInstructions: string | null;
+}): { subject: string; html: string } {
+  const money = documentMoney(p.currency);
+  const P = (s: string) => `<p style="margin:0 0 16px">${s}</p>`;
+  const row = (a: string, b: string, strong = false) =>
+    `<tr><th scope="row" style="text-align:left;font-weight:400;color:#52525b;padding:9px 0;border-bottom:1px solid #e4e4e7">${esc(a)}</th>` +
+    `<td style="text-align:right;padding:9px 0;border-bottom:1px solid #e4e4e7${strong ? ";font-weight:600" : ""}">${b}</td></tr>`;
+  const button = (s: string) =>
+    `<p style="margin:0 0 20px"><a href="https://dashboard.vellon.ca/settings/vellon-billing" style="display:inline-block;padding:12px 18px;border-radius:6px;background:#2F5BE0;color:#ffffff;font-weight:600;text-decoration:none">${s}</a></p>`;
+  const nothing = p.total <= 0;
+  const paid = !nothing && p.left === 0;
+  const lead = nothing
+    ? "There is nothing to pay."
+    : paid
+      ? "It is <strong>paid</strong>, so there is nothing to do."
+      : p.hasCard
+        ? "It is not fully paid yet. You can pay it from your billing page."
+        : "There is no card on file, so it has not been paid.";
+  return {
+    subject: `Your Vellon invoice for ${p.periodLabel}: ${nothing ? "nothing to pay" : paid ? "paid" : `${money(p.left)} to pay`}`,
+    html:
+      `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;max-width:560px;margin:0 auto;padding:8px;color:#18181b;font-size:16px;line-height:1.5">` +
+      P(`Your invoice for ${esc(p.periodLabel)} is attached. ${lead}`) +
+      `<table style="width:100%;border-collapse:collapse;margin:0 0 20px;font-size:15px">` +
+      row(`Fees for ${p.periodLabel}, tax included`, money(p.total)) +
+      p.payments.map((x) => row(x.label, money(x.amount))).join("") +
+      row("Left to pay", money(p.left), true) +
+      `</table>` +
+      (p.left > 0
+        ? button(p.hasCard ? "Pay now" : "Add a card and pay") +
+          (p.paymentInstructions ? P(`Other ways to pay: <span style="white-space:pre-wrap">${esc(p.paymentInstructions)}</span>`) : "")
+        : "") +
+      `<p style="margin:0;padding-top:16px;border-top:1px solid #e4e4e7;font-size:14px;color:#52525b">Questions? Reply to this email.<br>Vellon</p></div>`,
+  };
+}

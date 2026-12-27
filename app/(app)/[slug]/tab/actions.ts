@@ -1,9 +1,9 @@
 "use server";
 
 import { requirePlatformOwner } from "@/lib/auth/guard";
-import { loadSpoke } from "@/lib/connectors/spoke";
+import { loadSpoke, spokeFunction } from "@/lib/connectors/spoke";
 import { writeAudit } from "@/lib/audit";
-import { invoiceStates, tabRpc, type Parts, type TabLine, type TabOverview } from "@/lib/tab";
+import { invoiceStates, runPaymentCheck, settleInvoices, tabRpc, type Parts, type TabCompany, type TabLine, type TabOverview } from "@/lib/tab";
 
 type Result<T> = { ok: true; data: T } | { ok: false; error: string };
 export type TabLines = { time_zone: string; total: number; lines: TabLine[] };
@@ -118,6 +118,107 @@ export async function runTabCheck(slug: string): Promise<Result<null>> {
   try {
     const spoke = await loadSpoke(slug);
     await tabRpc(spoke, "company_fee_run_check", { p_from: null });
+    await runPaymentCheck(spoke);
+    return { ok: true, data: null };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function getTabCompany(slug: string, companyId: string): Promise<Result<TabCompany>> {
+  await requirePlatformOwner();
+  try {
+    const data = await tabRpc<TabCompany | null>(await loadSpoke(slug), "company_fee_company", { p_company: companyId });
+    return data ? { ok: true, data } : { ok: false, error: "No such company." };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** Pay now stops too while a company is paused. */
+export async function setCharging(slug: string, input: { companyId: string; on: boolean }): Promise<Result<null>> {
+  const owner = await requirePlatformOwner();
+  try {
+    const spoke = await loadSpoke(slug);
+    await tabRpc(spoke, "company_fee_set_charging", { p_company: input.companyId, p_on: input.on });
+    await writeAudit({
+      actorUserId: owner.id, projectSlug: spoke.slug, action: "tab.charging", target: input.companyId,
+      after: { charging: input.on },
+    });
+    return { ok: true, data: null };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** Applies at once. */
+export async function setLimit(
+  slug: string,
+  input: { companyId: string; from: number; limit: number },
+): Promise<Result<null>> {
+  const owner = await requirePlatformOwner();
+  if (!wholeCents(input.limit)) return { ok: false, error: "Enter an amount." };
+  try {
+    const spoke = await loadSpoke(slug);
+    await tabRpc(spoke, "company_fee_set_limit", { p_company: input.companyId, p_limit: input.limit });
+    await writeAudit({
+      actorUserId: owner.id, projectSlug: spoke.slug, action: "tab.limit", target: input.companyId,
+      before: { limit: input.from }, after: { limit: input.limit },
+    });
+    // The company is told now. If this fails the hourly job sends it, before any charge.
+    await spokeFunction(spoke, "company-fee-charge", { action: "emails", company: input.companyId }).catch((e) =>
+      console.error("[tab] limit email left for the hourly job:", e),
+    );
+    return { ok: true, data: null };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** Money that came outside the card. `key` is made when the window opens: a second click adds nothing. */
+export async function recordPayment(
+  slug: string,
+  input: { companyId: string; amount: number; date: string; reason: string; key: string },
+): Promise<Result<null>> {
+  const owner = await requirePlatformOwner();
+  if (!wholeCents(input.amount)) return { ok: false, error: "Enter an amount." };
+  if (!input.reason.trim()) return { ok: false, error: "Write a reason." };
+  try {
+    const spoke = await loadSpoke(slug);
+    const id = await tabRpc<string>(spoke, "company_fee_record_payment", {
+      p_company: input.companyId, p_amount: input.amount, p_paid_on: input.date,
+      p_reason: input.reason, p_by: owner.email ?? owner.id, p_key: input.key,
+    });
+    await writeAudit({
+      actorUserId: owner.id, projectSlug: spoke.slug, action: "tab.payment", target: input.companyId,
+      after: { amount: input.amount, date: input.date, reason: input.reason.trim(), line: id },
+    });
+    // The payment is saved; an invoice left at "sent" is put right by the morning run.
+    await tabRpc<TabOverview>(spoke, "company_fee_overview")
+      .then((o) => settleInvoices(spoke, o.months))
+      .catch((e) => console.error("[tab] invoices not settled:", e));
+    return { ok: true, data: null };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** A refund or a lost dispute the check found. The company owes that money again. */
+export async function recordReturn(
+  slug: string,
+  input: { companyId: string; chargeId: string; ref: string; amount: number; reason: string },
+): Promise<Result<null>> {
+  const owner = await requirePlatformOwner();
+  try {
+    const spoke = await loadSpoke(slug);
+    const id = await tabRpc<string>(spoke, "company_fee_record_return", {
+      p_charge: input.chargeId, p_amount: input.amount, p_ref: input.ref, p_reason: input.reason, p_by: owner.email ?? owner.id,
+    });
+    await writeAudit({
+      actorUserId: owner.id, projectSlug: spoke.slug, action: "tab.return", target: input.companyId,
+      after: { amount: input.amount, ref: input.ref, line: id },
+    });
+    await runPaymentCheck(spoke).catch((e) => console.error("[tab] check after a return failed:", e));
     return { ok: true, data: null };
   } catch (e) {
     return fail(e);

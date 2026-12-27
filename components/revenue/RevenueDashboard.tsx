@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState, useTransition } from "react";
 import {
   getRevenueOverview,
@@ -1478,18 +1479,13 @@ function InvoiceSection({ slug }: { slug: string }) {
                     <ActBtn onClick={() => preview(inv.id)} muted>
                       {previewingId === inv.id ? "…" : "Preview / Download PDF"}
                     </ActBtn>
-                    {inv.status === "draft" &&
-                      (inv.currency === "CAD" ? (
-                        <ActBtn onClick={() => send(inv.id)}>Send invoice</ActBtn>
-                      ) : (
-                        <span
-                          className="self-center text-xs text-zinc-500"
-                          title="There is no way yet for a company outside Canada to pay an invoice."
-                        >
-                          Sending not available
-                        </span>
-                      ))}
-                    {inv.status === "sent" && (
+                    {inv.status === "draft" && <ActBtn onClick={() => send(inv.id)}>Send invoice</ActBtn>}
+                    {inv.status === "sent" && inv.on_tab && (
+                      <Link href={`/${slug}/tab/${inv.company_id}`} className="self-center text-xs text-accent hover:underline">
+                        Record a payment on the tab
+                      </Link>
+                    )}
+                    {inv.status === "sent" && !inv.on_tab && (
                       <ActBtn onClick={() => setStatus(inv.id, "paid")}>
                         Mark paid
                       </ActBtn>

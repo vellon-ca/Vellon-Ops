@@ -1,13 +1,15 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase/admin";
 import { assertEmailAllowed, loadSpoke } from "@/lib/connectors/spoke";
-import { tabRpc, type TabOverview } from "@/lib/tab";
-import { buildTabAlert } from "@/lib/email/tabAlertEmail";
+import { runPaymentCheck, settleInvoices, tabRpc, tabStartsOn, type TabOverview } from "@/lib/tab";
+import { buildTabAlert, type CompanyEmailProblem } from "@/lib/email/tabAlertEmail";
+import { runDueInvoices } from "@/lib/invoices";
 
-// Every morning (Vercel Schedules, vercel.json, 11:00 UTC; the check itself runs at 09:30 on the
-// spoke). It runs HERE, not beside the check, so a check that never ran is
+// Every morning (Vercel Schedules, vercel.json, 11:00 UTC; the check of rides runs at 09:30 on the
+// spoke, the check of Stripe payments runs here). It runs HERE, not beside the check, so a check that never ran is
 // noticed too. Prod spokes only: Resend has no test mode.
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(request: NextRequest) {
   const secret = process.env.CRON_SECRET;
@@ -28,8 +30,23 @@ export async function GET(request: NextRequest) {
   for (const { slug } of projects) {
     try {
       const spoke = await loadSpoke(slug);
+      // Stripe against the tab, before reading it: what this finds goes in the same email.
+      let payments: string | null = null;
+      const invoices: string[] = [];
+      let emails: CompanyEmailProblem[] = [];
+      if (await tabStartsOn(spoke)) {
+        await runPaymentCheck(spoke).catch((e) => {
+          payments = (e as Error).message;
+        });
+        // What the charge job did not get to on the 1st.
+        await runDueInvoices(spoke)
+          .then((r) => invoices.push(...r.failed.map((f) => `${f.company}: ${f.error}`)))
+          .catch((e) => invoices.push((e as Error).message));
+        emails = await tabRpc<CompanyEmailProblem[]>(spoke, "company_fee_email_problems");
+      }
       const tab = await tabRpc<TabOverview>(spoke, "company_fee_overview").catch((e) => ({ failed: (e as Error).message }));
-      const mail = buildTabAlert(spoke.name, `https://${host}/${slug}/tab`, tab);
+      const mail = buildTabAlert(spoke.name, `https://${host}/${slug}/tab`, tab, { paymentsFailed: payments, invoices, emails });
+      if (!("failed" in tab)) await settleInvoices(spoke, tab.months);
       if (!mail) {
         results[slug] = "all well";
         continue;

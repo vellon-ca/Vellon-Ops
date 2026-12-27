@@ -79,6 +79,20 @@ export function spokeSupabase(spoke: Spoke): SupabaseClient {
   });
 }
 
+/** Calls one of the spoke's Edge Functions with the service-role key. Throws on anything but 2xx. */
+export async function spokeFunction(spoke: Spoke, name: string, body: unknown): Promise<void> {
+  const res = await fetch(`${requireEnv(`${spoke.credentialKey}_SUPABASE_URL`)}/functions/v1/${name}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${requireEnv(`${spoke.credentialKey}_SUPABASE_SERVICE_ROLE`)}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new SpokeError(`${name}: ${res.status} ${(await res.text()).slice(0, 200)}`);
+}
+
 // ── Stripe, scoped to the spoke ─────────────────────────────────────
 // Deliberately NOT a global process.env read. A dev spoke resolving the live
 // Stripe key is the crossed pair that on 2026-09-22 put four sandbox disputes

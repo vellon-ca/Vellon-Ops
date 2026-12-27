@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { getTab, runTabCheck, type TabData } from "@/app/(app)/[slug]/tab/actions";
+import { paymentProblemText } from "@/lib/feePaymentText";
+import { cardName } from "./Payments";
 import { button, card, cents, dayIn, describeProblem, monthName, owedByCurrency } from "./shared";
 
 // Vellon's own calendar, for which two months the columns show. The amounts are
@@ -57,9 +59,9 @@ export function TabDashboard({ slug }: { slug: string }) {
   const lastRun = data?.runs[0];
   const late = !!data?.starts_on && (!lastRun || Date.now() - new Date(lastRun.ran_at).getTime() > 26 * 3_600_000);
 
-  // A month whose invoice is marked paid is settled. Payments join the tab later
-  // (stage 4); until then this is what keeps "owed" from only ever growing.
-  const unpaid = (data?.months ?? []).filter((m) => data!.invoices[`${m.company_id}|${m.month}`] !== "paid");
+  const lastPay = data?.payment_runs[0];
+  const payProblems = data?.payment_problems ?? [];
+  const billingOf = (id: string) => data?.billing.find((b) => b.company_id === id);
   const companies = new Map<string, { id: string; name: string; currency: string }>();
   for (const m of data?.months ?? [])
     companies.set(m.company_id, { id: m.company_id, name: m.company_name, currency: m.currency });
@@ -68,7 +70,7 @@ export function TabDashboard({ slug }: { slug: string }) {
   const rows = [...companies.values()].sort((a, b) => a.name.localeCompare(b.name));
   const monthOf = (id: string, month: string) => data?.months.find((m) => m.company_id === id && m.month === month);
 
-  const owed = owedByCurrency(unpaid.map((m) => ({ currency: m.currency, amount: m.total })));
+  const owed = owedByCurrency((data?.balances ?? []).map((b) => ({ currency: b.currency, amount: b.balance_cents })));
   const added = owedByCurrency(
     (data?.months ?? []).filter((m) => m.month === thisMonth).map((m) => ({ currency: m.currency, amount: m.total })),
   );
@@ -85,7 +87,7 @@ export function TabDashboard({ slug }: { slug: string }) {
         </div>
         {data?.starts_on && (
           <button onClick={check} disabled={checking} className={button}>
-            {checking ? "Checking…" : "Run the check now"}
+            {checking ? "Checking…" : "Run the checks now"}
           </button>
         )}
       </div>
@@ -138,6 +140,38 @@ export function TabDashboard({ slug }: { slug: string }) {
             </section>
           )}
 
+          {payProblems.length > 0 && (
+            <section aria-label="Payment problems" className="rounded-xl border border-red-800 bg-red-950/50 p-4 text-sm">
+              <p className="font-semibold text-red-200">
+                {payProblems.length === 1 ? "1 payment to look at" : `${payProblems.length} payments to look at`}
+              </p>
+              <ul className="mt-2 divide-y divide-red-900/60">
+                {payProblems.slice(0, 20).map((p) => {
+                  const t = paymentProblemText(p);
+                  const known = p.company_id && companies.has(p.company_id);
+                  return (
+                    <li key={`${p.intent}${p.problem}${p.ref}`} className="flex flex-wrap items-center justify-between gap-3 py-2 text-red-200">
+                      <span>
+                        {p.company_name ?? (known ? companies.get(p.company_id!)!.name : "Unknown company")}: {t.what.toLowerCase()}. {t.says}
+                      </span>
+                      {known ? (
+                        <Link
+                          href={`/${slug}/tab/${p.company_id}`}
+                          className="inline-flex h-11 items-center rounded-md bg-red-600 px-4 font-semibold text-white hover:bg-red-500"
+                        >
+                          Look at it
+                        </Link>
+                      ) : (
+                        <span className="font-mono text-xs">{p.intent}</span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+              {payProblems.length > 20 && <p className="text-red-200">And {payProblems.length - 20} more.</p>}
+            </section>
+          )}
+
           <section className="grid gap-4 sm:grid-cols-3">
             <Stat label="Owed to Vellon now" values={owed} />
             <Stat label={`Added in ${shortMonth(thisMonth)} so far`} values={added} />
@@ -151,13 +185,18 @@ export function TabDashboard({ slug }: { slug: string }) {
                     : `${lastRun.problems} problem${lastRun.problems === 1 ? "" : "s"} in ${lastRun.lines_checked} lines`}
                 </p>
               )}
+              <p className={"mt-0.5 text-sm " + (lastPay?.problems ? "text-red-300" : "text-zinc-400")}>
+                {!lastPay ? "Payments not compared yet"
+                  : `${lastPay.checked} payment${lastPay.checked === 1 ? "" : "s"}, ` +
+                    (lastPay.problems ? `${lastPay.problems} problem${lastPay.problems === 1 ? "" : "s"}` : "all match")}
+              </p>
             </div>
           </section>
 
           <section className="space-y-3">
             <h2 className="font-semibold text-zinc-100">Companies</h2>
             <div className={`${card} overflow-x-auto`}>
-              <table className="w-full min-w-[720px] text-left text-sm tabular-nums">
+              <table className="w-full min-w-[860px] text-left text-sm tabular-nums">
                 <thead>
                   <tr className="border-b border-zinc-800 text-xs text-zinc-400">
                     <th className={th}>Company</th>
@@ -165,21 +204,24 @@ export function TabDashboard({ slug }: { slug: string }) {
                     <th className={`${th} text-right`}>{shortMonth(thisMonth)} so far</th>
                     <th className={`${th} text-right`}>{shortMonth(lastMonth)}</th>
                     <th className={th}>{shortMonth(lastMonth)} invoice</th>
+                    <th className={th}>Card</th>
                     <th className={th}>Check</th>
                   </tr>
                 </thead>
                 <tbody>
                   {rows.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="px-4 py-6 text-center text-zinc-400">
+                      <td colSpan={7} className="px-4 py-6 text-center text-zinc-400">
                         No lines yet.
                       </td>
                     </tr>
                   )}
                   {rows.map((c) => {
                     const last = monthOf(c.id, lastMonth);
-                    const problems = data.problems.filter((p) => p.company_id === c.id).length;
-                    const owes = unpaid.filter((m) => m.company_id === c.id).reduce((s, m) => s + m.total, 0);
+                    const problems =
+                      data.problems.filter((p) => p.company_id === c.id).length +
+                      payProblems.filter((p) => p.company_id === c.id).length;
+                    const owes = data.balances.filter((b) => b.company_id === c.id).reduce((s, b) => s + b.balance_cents, 0);
                     return (
                       <tr key={c.id} className="border-b border-zinc-800 last:border-0">
                         <td className={td}>
@@ -193,7 +235,10 @@ export function TabDashboard({ slug }: { slug: string }) {
                           {last ? cents(last.total, c.currency) : <span className="text-zinc-400">No lines</span>}
                         </td>
                         <td className={td}>
-                          <InvoiceState state={last && (data.invoices[`${c.id}|${lastMonth}`] ?? "none")} />
+                          <InvoiceState state={last && (data.invoices[`${c.id}|${lastMonth}`] ?? "none")} covered={last?.paid} />
+                        </td>
+                        <td className={td}>
+                          <CardState b={billingOf(c.id)} />
                         </td>
                         <td className={td}>
                           {problems > 0 ? (
@@ -253,10 +298,19 @@ function Stat({ label, values }: { label: string; values: string[] }) {
   );
 }
 
-export function InvoiceState({ state }: { state: string | undefined }) {
+function CardState({ b }: { b: TabData["billing"][number] | undefined }) {
+  if (!b?.card) return <span className="text-amber-300">No card yet</span>;
+  if (!b.charging) return <span className="text-amber-300">Paused</span>;
+  if (b.charge?.state === "failed")
+    return <span className="text-red-300">Declined{b.charge.tried_at && ` ${dayIn(b.charge.tried_at, "America/Halifax")}`}</span>;
+  return <span className="text-zinc-300">{cardName(b.card)}</span>;
+}
+
+/** `covered`: the tab's payments reach this month, whatever the invoice says. */
+export function InvoiceState({ state, covered }: { state: string | undefined; covered?: boolean }) {
   if (!state) return <span className="text-zinc-400">None</span>;
   const [text, tone] =
-    state === "paid" ? ["Paid", "text-zinc-300"]
+    state === "paid" || (state === "sent" && covered) ? ["Paid", "text-zinc-300"]
     : state === "sent" ? ["Sent, not paid", "text-amber-300"]
     : state === "draft" ? ["Draft", "text-amber-300"]
     : state === "void" ? ["Void", "text-amber-300"]
