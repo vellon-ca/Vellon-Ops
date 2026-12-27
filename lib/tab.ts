@@ -97,6 +97,27 @@ export type TabCompany = {
   payments: TabPayment[];
 };
 
+/** Cash rides pause without a working card (mgcj 20270101000000). null = the rule does not apply. */
+export type CashStatus = {
+  paused: boolean;
+  why: "no_card" | "unpaid" | null;
+  since: string | null;
+  /** YYYY-MM-DD: the first day cash is paused if nothing changes. */
+  pauses_on: string | null;
+  waiver: { until: string | null; reason: string; by: string; at: string } | null;
+};
+export type CashRow = { company_id: string; company_name: string; currency: string; status: CashStatus | null };
+export type CashEvent = {
+  kind: "allowed" | "paused" | "back";
+  at: string;
+  until?: string | null;
+  reason?: string;
+  by?: string;
+  ended_at?: string | null;
+  ended_by?: string | null;
+};
+export type CashCompany = { status: CashStatus | null; history: CashEvent[] };
+
 export type TabRun = { ran_at: string; lines_checked: number; added: number; problems: number };
 
 export type TabOverview = {
@@ -163,6 +184,13 @@ export async function tabRpc<T>(spoke: Spoke, fn: string, args: Record<string, u
   }
   return data as T;
 }
+
+/** The cash rule, or null while its migration is not on this spoke. */
+export const cashRpc = <T>(spoke: Spoke, fn: string, args: Record<string, unknown> = {}): Promise<T | null> =>
+  tabRpc<T>(spoke, fn, args).catch((e) => {
+    if (e instanceof TabNotInstalled) return null;
+    throw e;
+  });
 
 /** A nightly check later than this has not run. It runs every 24 hours. */
 export const CHECK_LATE_HOURS = 26;

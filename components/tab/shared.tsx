@@ -27,6 +27,13 @@ export const monthName = (month: string) =>
 export const dayIn = (iso: string, timeZone: string) =>
   new Date(iso).toLocaleDateString("en-CA", { month: "short", day: "numeric", timeZone });
 
+/** A plain date that is already the company's own day. */
+export const plainDay = (iso: string) =>
+  new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-CA", { month: "short", day: "numeric", timeZone: "UTC" });
+
+export const addDays = (iso: string, n: number) =>
+  new Date(Date.parse(`${iso}T12:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+
 /** What is still unpaid, per currency: never one sum across currencies. */
 export function owedByCurrency(rows: { currency: string; amount: number }[]): string[] {
   const sums = new Map<string, number>();

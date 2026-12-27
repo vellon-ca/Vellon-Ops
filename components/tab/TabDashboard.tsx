@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { getTab, runTabCheck, type TabData } from "@/app/(app)/[slug]/tab/actions";
 import { paymentProblemText } from "@/lib/feePaymentText";
+import { CashState } from "./Cash";
 import { cardName } from "./Payments";
 import { button, card, cents, dayIn, describeProblem, monthName, owedByCurrency } from "./shared";
 
@@ -67,6 +68,10 @@ export function TabDashboard({ slug }: { slug: string }) {
     companies.set(m.company_id, { id: m.company_id, name: m.company_name, currency: m.currency });
   for (const p of data?.problems ?? [])
     companies.set(p.company_id, { id: p.company_id, name: p.company_name, currency: p.currency });
+  // A company without a line yet can be paused too, so it has to be in the list.
+  for (const c of data?.cash ?? [])
+    if (c.status) companies.set(c.company_id, { id: c.company_id, name: c.company_name, currency: c.currency });
+  const cashOf = (id: string) => data?.cash?.find((c) => c.company_id === id)?.status;
   const rows = [...companies.values()].sort((a, b) => a.name.localeCompare(b.name));
   const monthOf = (id: string, month: string) => data?.months.find((m) => m.company_id === id && m.month === month);
 
@@ -196,7 +201,7 @@ export function TabDashboard({ slug }: { slug: string }) {
           <section className="space-y-3">
             <h2 className="font-semibold text-zinc-100">Companies</h2>
             <div className={`${card} overflow-x-auto`}>
-              <table className="w-full min-w-[860px] text-left text-sm tabular-nums">
+              <table className="w-full min-w-[980px] text-left text-sm tabular-nums">
                 <thead>
                   <tr className="border-b border-zinc-800 text-xs text-zinc-400">
                     <th className={th}>Company</th>
@@ -205,13 +210,14 @@ export function TabDashboard({ slug }: { slug: string }) {
                     <th className={`${th} text-right`}>{shortMonth(lastMonth)}</th>
                     <th className={th}>{shortMonth(lastMonth)} invoice</th>
                     <th className={th}>Card</th>
+                    {data.cash && <th className={th}>Cash rides</th>}
                     <th className={th}>Check</th>
                   </tr>
                 </thead>
                 <tbody>
                   {rows.length === 0 && (
                     <tr>
-                      <td colSpan={7} className="px-4 py-6 text-center text-zinc-400">
+                      <td colSpan={data.cash ? 8 : 7} className="px-4 py-6 text-center text-zinc-400">
                         No lines yet.
                       </td>
                     </tr>
@@ -240,6 +246,11 @@ export function TabDashboard({ slug }: { slug: string }) {
                         <td className={td}>
                           <CardState b={billingOf(c.id)} />
                         </td>
+                        {data.cash && (
+                          <td className={td}>
+                            <CashState s={cashOf(c.id)} />
+                          </td>
+                        )}
                         <td className={td}>
                           {problems > 0 ? (
                             <span className="font-semibold text-red-300">
