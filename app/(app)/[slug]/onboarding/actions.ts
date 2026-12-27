@@ -19,7 +19,7 @@ import {
   validateFlatFees,
   type FlatFees,
 } from "@/lib/companyIdentity";
-import { countryOf } from "@/lib/countries";
+import { countryOf, rateFromKm, rateToKm } from "@/lib/countries";
 
 export type ActionResult<T> =
   | { ok: true; data: T }
@@ -53,7 +53,8 @@ export async function createCompany(
   name: string;
   platformFeePercent: number;
   baseFare: number;
-  ratePerKm: number;
+  /** Per km, or per mile where the company works in miles. */
+  rate: number;
   hstNumber?: string;
   billingEmail?: string;
   billingAddress?: string;
@@ -83,7 +84,7 @@ export async function createCompany(
   if (!name) return { ok: false, error: "Company name is required." };
   if (input.platformFeePercent < 0 || input.platformFeePercent > 100)
     return { ok: false, error: "Platform fee must be between 0 and 100%." };
-  if (input.baseFare < 0 || input.ratePerKm < 0)
+  if (input.baseFare < 0 || input.rate < 0)
     return { ok: false, error: "Fare values can't be negative." };
   const country = countryOf(input.country);
   if (!country) return { ok: false, error: "Choose the company's country." };
@@ -144,7 +145,7 @@ export async function createCompany(
       ...(companySlug ? { slug: companySlug } : {}),
       platform_fee_percent: input.platformFeePercent,
       base_fare: input.baseFare,
-      rate_per_km: input.ratePerKm,
+      rate_per_km: rateToKm(input.rate, country.distanceUnit),
       hst_number: input.hstNumber?.trim() || null,
       billing_email: input.billingEmail?.trim() || null,
       billing_address: input.billingAddress?.trim() || null,
@@ -748,9 +749,12 @@ export async function listCompanies(
 export type CompanyDetail = CompanyRow & FlatFees & {
   /** ISO 3166-1. Chosen at onboarding, read-only here. */
   country: string;
+  /** "km" or "mi"; follows the country. */
+  distanceUnit: string;
   platformFeePercent: number;
   baseFare: number;
-  ratePerKm: number;
+  /** Per km, or per mile where the company works in miles. */
+  rate: number;
   hstNumber: string | null;
   billingEmail: string | null;
   billingAddress: string | null;
@@ -778,7 +782,7 @@ export async function getCompanyForEdit(
   const { data: company, error } = await mgcj
     .from("companies")
     .select(
-      "id, name, slug, country, currency, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone, stripe_direct_account_id, stripe_direct_card_status, vellon_ride_fee, courier_vellon_fee, courier_priority_fee, cancel_vellon_fee",
+      "id, name, slug, country, currency, distance_unit, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone, stripe_direct_account_id, stripe_direct_card_status, vellon_ride_fee, courier_vellon_fee, courier_priority_fee, cancel_vellon_fee",
     )
     .eq("id", companyId)
     .maybeSingle();
@@ -818,7 +822,8 @@ export async function getCompanyForEdit(
       stripeOnboarded: company.stripe_direct_card_status === "active",
       platformFeePercent: Number(company.platform_fee_percent),
       baseFare: Number(company.base_fare),
-      ratePerKm: Number(company.rate_per_km),
+      distanceUnit: company.distance_unit as string,
+      rate: rateFromKm(Number(company.rate_per_km), company.distance_unit),
       hstNumber: company.hst_number,
       billingEmail: company.billing_email,
       billingAddress: company.billing_address,
@@ -843,7 +848,8 @@ export async function updateCompany(
   name: string;
   platformFeePercent: number;
   baseFare: number;
-  ratePerKm: number;
+  /** Per km, or per mile where the company works in miles. */
+  rate: number;
   hstNumber?: string;
   billingEmail?: string;
   billingAddress?: string;
@@ -860,7 +866,7 @@ export async function updateCompany(
   if (!name) return { ok: false, error: "Company name is required." };
   if (input.platformFeePercent < 0 || input.platformFeePercent > 100)
     return { ok: false, error: "Platform fee must be between 0 and 100%." };
-  if (input.baseFare < 0 || input.ratePerKm < 0)
+  if (input.baseFare < 0 || input.rate < 0)
     return { ok: false, error: "Fare values can't be negative." };
 
   const feeError = validateFlatFees(input);
@@ -890,7 +896,7 @@ export async function updateCompany(
   const { data: before, error: beforeErr } = await mgcj
     .from("companies")
     .select(
-      "name, slug, country, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone, vellon_ride_fee, courier_vellon_fee, courier_priority_fee, cancel_vellon_fee",
+      "name, slug, country, distance_unit, platform_fee_percent, base_fare, rate_per_km, hst_number, billing_email, billing_address, statement_descriptor_suffix, tax_rate_percent, tax_label, timezone, vellon_ride_fee, courier_vellon_fee, courier_priority_fee, cancel_vellon_fee",
     )
     .eq("id", input.companyId)
     .maybeSingle();
@@ -900,11 +906,18 @@ export async function updateCompany(
   const zoneError = validateTimeZone(input.timezone, before.country);
   if (zoneError) return { ok: false, error: zoneError };
 
+  // Untouched, the stored rate is kept as it is rather than converted there
+  // and back.
+  const ratePerKm =
+    input.rate === rateFromKm(Number(before.rate_per_km), before.distance_unit)
+      ? Number(before.rate_per_km)
+      : rateToKm(input.rate, before.distance_unit);
+
   const after = {
     name,
     platform_fee_percent: input.platformFeePercent,
     base_fare: input.baseFare,
-    rate_per_km: input.ratePerKm,
+    rate_per_km: ratePerKm,
     hst_number: input.hstNumber?.trim() || null,
     billing_email: input.billingEmail?.trim() || null,
     billing_address: input.billingAddress?.trim() || null,

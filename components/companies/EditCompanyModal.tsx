@@ -15,7 +15,7 @@ import {
   TAX_LABEL_MAX,
   FLAT_FEES,
 } from "@/lib/companyIdentity";
-import { countryOf } from "@/lib/countries";
+import { countryOf, unitWord } from "@/lib/countries";
 
 const input =
   "w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-accent";
@@ -73,7 +73,7 @@ export function EditCompanyModal({
         name: String(f.get("name")),
         platformFeePercent: Number(f.get("fee")),
         baseFare: Number(f.get("base")),
-        ratePerKm: Number(f.get("rate")),
+        rate: Number(f.get("rate")),
         hstNumber: String(f.get("hst") || ""),
         billingEmail: String(f.get("billingEmail") || ""),
         billingAddress: String(f.get("billingAddress") || ""),
@@ -94,7 +94,7 @@ export function EditCompanyModal({
 
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/60 p-4">
-      <div className="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-950 p-6 shadow-xl">
+      <div className="flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col rounded-xl border border-zinc-800 bg-zinc-950 p-6 shadow-xl">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold text-zinc-100">
             Edit {company?.name ?? "company"}
@@ -120,12 +120,15 @@ export function EditCompanyModal({
 
         {company && (
           <form
-            className="mt-4 space-y-4"
+            className="mt-4 flex min-h-0 flex-col"
             onSubmit={(e) => {
               e.preventDefault();
               submit(new FormData(e.currentTarget));
             }}
           >
+            {/* Only the fields scroll: the title, any error and the buttons stay
+                in view. The side padding keeps focus rings from being cut off. */}
+            <div className="-mx-2 min-h-0 space-y-4 overflow-y-auto px-2 pb-1">
             <div className="space-y-1.5">
               <label className={label}>Company name</label>
               <input name="name" required defaultValue={company.name} className={input} />
@@ -164,13 +167,16 @@ export function EditCompanyModal({
                 />
               </div>
               <div className="space-y-1.5">
-                <label className={label}>Per km</label>
+                <label className={label}>Per {unitWord(company.distanceUnit)}</label>
                 <input
                   name="rate"
                   type="number"
-                  step="0.01"
+                  min="0"
+                  // Not 0.01: the dashboard accepts finer rates, and the browser
+                  // would then refuse to save any change here.
+                  step="any"
                   required
-                  defaultValue={company.ratePerKm}
+                  defaultValue={company.rate}
                   className={input}
                 />
               </div>
@@ -340,7 +346,8 @@ export function EditCompanyModal({
                 className={input}
               />
             </div>
-            <div className="flex gap-2 pt-2">
+            </div>
+            <div className="flex shrink-0 gap-2 pt-4">
               <button
                 type="button"
                 onClick={onClose}

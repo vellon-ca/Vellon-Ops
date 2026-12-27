@@ -83,3 +83,25 @@ export const COUNTRIES: ReadonlyArray<Country> = [
 export function countryOf(code: string | null | undefined): Country | null {
   return COUNTRIES.find((c) => c.code === code) ?? null;
 }
+
+// ── Rates per km / per mile ─────────────────────────────────────────
+// mgcj always stores a rate per KM (companies.rate_per_km, 6 decimals) and
+// prices in km. A company that works in miles types and reads it per mile.
+// Same arithmetic as mgcj-dashboard src/lib/companyUnits.ts.
+
+const KM_PER_MILE = 1.609344;
+
+/** "km" or "mile", for a label. */
+export function unitWord(unit: string): string {
+  return unit === "mi" ? "mile" : "km";
+}
+
+/** A stored per-km rate, in the company's own unit. */
+export function rateFromKm(perKm: number, unit: string): number {
+  return unit === "mi" ? Number((perKm * KM_PER_MILE).toFixed(4)) : perKm;
+}
+
+/** A rate typed in the company's own unit, as stored. */
+export function rateToKm(typed: number, unit: string): number {
+  return unit === "mi" ? Number((typed / KM_PER_MILE).toFixed(6)) : typed;
+}
