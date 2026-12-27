@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { getTab, runTabCheck, type TabData } from "@/app/(app)/[slug]/tab/actions";
-import { paymentProblemText } from "@/lib/feePaymentText";
+import { paymentProblemText, rideFeeId } from "@/lib/feePaymentText";
 import { CashState } from "./Cash";
 import { cardName } from "./Payments";
 import { button, card, cents, dayIn, describeProblem, monthName, owedByCurrency } from "./shared";
@@ -167,7 +167,7 @@ export function TabDashboard({ slug }: { slug: string }) {
                           Look at it
                         </Link>
                       ) : (
-                        <span className="font-mono text-xs">{p.intent}</span>
+                        <span className="font-mono text-xs">{rideFeeId(p) ?? p.intent}</span>
                       )}
                     </li>
                   );

@@ -3,17 +3,17 @@
 // Stage 4 on the company page: card, limit, payments, and what the check of Stripe found.
 // Layout: claude.ai/artifact/PSNC2JR53Cg9qich2uMJT4, artboards 6 to 9.
 
-import { useState } from "react";
-import { recordPayment, recordReturn, setCharging, setLimit, tryCardAgain } from "@/app/(app)/[slug]/tab/actions";
-import { canRecordReturn, paymentProblemText } from "@/lib/feePaymentText";
+import { useEffect, useState } from "react";
+import { getPaybackRides, recordPayment, recordReturn, setCharging, setLimit, setPayback, tryCardAgain } from "@/app/(app)/[slug]/tab/actions";
+import { canRecordReturn, paymentProblemText, rideFeeId } from "@/lib/feePaymentText";
 import type { PaymentProblem } from "@/lib/feePaymentCheck";
-import type { CardLabel, TabCompany, TabFailing, TabPayment } from "@/lib/tab";
-import { Modal, button, card, cents, dayIn, input, plainDay, primary, toCents } from "./shared";
+import type { CardLabel, PaybackRide, TabCompany, TabFailing, TabPayment } from "@/lib/tab";
+import { Modal, button, card, cents, dayIn, input, monthName, plainDay, primary, toCents } from "./shared";
 
 const th = "px-4 py-2.5 font-medium";
 const td = "px-4 py-2.5 align-top";
 const link = "text-indigo-300 underline hover:text-indigo-200";
-export type Dialog = "payment" | "limit" | "pause" | "retry" | null;
+export type Dialog = "payment" | "limit" | "pause" | "retry" | "payback" | null;
 
 const BRANDS: Record<string, string> = { visa: "Visa", mastercard: "Mastercard", amex: "American Express", discover: "Discover" };
 export const cardName = (c: CardLabel) => `${BRANDS[c.brand ?? ""] ?? "Card"} ••${c.last4 ?? "????"}`;
@@ -56,6 +56,8 @@ export function PaymentProblems({
                 >
                   {busy === p.ref ? "Saving…" : "Record it"}
                 </button>
+              ) : rideFeeId(p) ? (
+                <span className="font-mono text-xs text-red-200">{rideFeeId(p)}</span>
               ) : (
                 <StripeLink intent={p.intent} text="Open at Stripe" />
               )}
@@ -102,11 +104,22 @@ export function BillingCards({ co, onOpen, children }: { co: TabCompany; onOpen:
   const box = `${card} p-4 text-sm`;
   const big = "mt-2 text-2xl font-semibold text-zinc-100";
   return (
-    <section className={`grid gap-4 ${children ? "sm:grid-cols-2 lg:grid-cols-4" : "sm:grid-cols-3"}`}>
+    <section className="grid grid-cols-[repeat(auto-fit,minmax(190px,1fr))] gap-4">
       <div className={box}>
         <p className="text-zinc-400">Owed now</p>
         <p className={big}>{cents(co.balance, co.currency)}</p>
         <p className={`mt-1 ${failed ? "text-red-300" : "text-zinc-400"}`}>{owedNote}</p>
+      </div>
+      <div className={box}>
+        <p className="text-zinc-400">From card rides</p>
+        <p className={big}>{co.payback.on ? `Up to ${co.payback.percent}%` : "Off"}</p>
+        <p className={`mt-1 ${co.payback.on && !co.payback.taking ? "text-amber-300" : "text-zinc-400"}`}>
+          {!co.payback.on ? "Card rides pay nothing towards it"
+            : co.payback.taking ? "Of each card fare, until nothing is owed"
+            : !co.charging ? "Not while charging is paused"
+            : "Starts when the company accepts the terms"}
+        </p>
+        <button onClick={() => onOpen("payback")} aria-label="Change what card rides pay" className={`mt-2.5 ${link}`}>Change</button>
       </div>
       <div className={box}>
         <p className="text-zinc-400">Card</p>
@@ -141,13 +154,15 @@ export function BillingCards({ co, onOpen, children }: { co: TabCompany; onOpen:
 
 function describePayment(p: TabPayment): { what: string; note: string } {
   const by = p.by ? ` By ${p.by}` : "";
+  if (p.kind === "payback") return { what: `${p.rides} card ride${p.rides === 1 ? "" : "s"}`, note: "Taken with the fare" };
   if (p.kind === "payment_received") return { what: "Recorded by hand", note: `“${p.reason}”${by}` };
   if (p.kind === "charge_returned") return { what: `Went back to ${cardName(p)}`, note: `${p.reason}.${by}` };
   const why = p.why === "limit" ? "Reached the limit" : p.why === "month_end" ? "After the month ended" : p.why === "retry" ? "Tried again after a decline" : "Pay now";
   return { what: cardName(p), note: p.source === "automatic" ? `${why}, added by the check` : why };
 }
 
-export function PaymentsTable({ co }: { co: TabCompany }) {
+export function PaymentsTable({ slug, co }: { slug: string; co: TabCompany }) {
+  const [month, setMonth] = useState<string | null>(null);
   return (
     <section className="space-y-3">
       <h2 className="font-semibold text-zinc-100">Payments</h2>
@@ -161,7 +176,7 @@ export function PaymentsTable({ co }: { co: TabCompany }) {
                 <th className={th}>Date</th>
                 <th className={th}>What</th>
                 <th className={`${th} text-right`}>Amount</th>
-                <th className={`${th} text-right`}>At Stripe</th>
+                <th className={`${th} text-right`}>Details</th>
               </tr>
             </thead>
             <tbody>
@@ -169,13 +184,19 @@ export function PaymentsTable({ co }: { co: TabCompany }) {
                 const d = describePayment(p);
                 return (
                   <tr key={p.id} className="border-b border-zinc-800 last:border-0">
-                    <td className={`${td} whitespace-nowrap`}>{dayIn(p.at, co.time_zone)}</td>
+                    <td className={`${td} whitespace-nowrap`}>{p.kind === "payback" ? monthName(p.month) : dayIn(p.at, co.time_zone)}</td>
                     <td className={td}>
                       <div>{d.what}</div>
                       <div className="text-[13px] text-zinc-400">{d.note}</div>
                     </td>
                     <td className={`${td} text-right font-semibold text-zinc-100`}>{cents(p.amount, co.currency)}</td>
-                    <td className={`${td} text-right`}>{p.intent && <StripeLink intent={p.intent} text="Open" />}</td>
+                    <td className={`${td} whitespace-nowrap text-right`}>
+                      {p.kind === "payback" ? (
+                        <button onClick={() => setMonth(p.month)} aria-label={`See the rides of ${monthName(p.month)}`} className={link}>See rides</button>
+                      ) : (
+                        p.intent && <StripeLink intent={p.intent} text="Open at Stripe" />
+                      )}
+                    </td>
                   </tr>
                 );
               })}
@@ -183,7 +204,75 @@ export function PaymentsTable({ co }: { co: TabCompany }) {
           </table>
         </div>
       )}
+      {month && <PaybackRides slug={slug} co={co} month={month} onClose={() => setMonth(null)} />}
     </section>
+  );
+}
+
+function PaybackRides({ slug, co, month, onClose }: { slug: string; co: TabCompany; month: string; onClose: () => void }) {
+  const [rides, setRides] = useState<PaybackRide[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    getPaybackRides(slug, { companyId: co.company_id, month }).then((res) => {
+      if (!live) return;
+      if (res.ok) setRides(res.data);
+      else setError(res.error);
+    });
+    return () => {
+      live = false;
+    };
+  }, [slug, co.company_id, month]);
+  const plain = (n: number) => (n / 100).toFixed(2);
+  return (
+    <Modal onClose={onClose} label={`Card rides of ${monthName(month)}`}>
+      <div>
+        <h2 className="text-lg font-semibold">Card rides that paid towards the tab</h2>
+        <p className="mt-1 text-zinc-400">{co.company_name}, {monthName(month)}</p>
+      </div>
+      {error && <p role="alert" className="text-red-300">{error}</p>}
+      {!rides && !error && <p className="text-zinc-400">Loading…</p>}
+      {rides && (
+        <div className="max-h-[60vh] overflow-auto rounded-xl border border-zinc-700">
+          <table className="w-full text-left tabular-nums">
+            <thead className="sticky top-0 bg-zinc-900">
+              <tr className="border-b border-zinc-700 text-xs text-zinc-400">
+                <th className={th}>Date</th>
+                <th className={th}>Ride</th>
+                <th className={`${th} text-right`}>Fare</th>
+                <th className={`${th} text-right`}>To the tab</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rides.map((r) => (
+                <tr key={r.ride_id} className="border-b border-zinc-800">
+                  <td className={`${td} whitespace-nowrap`}>{dayIn(r.at, co.time_zone)}</td>
+                  <td className={td}>
+                    <div>{r.ride_ref ?? "No number"}</div>
+                    <div className="text-[13px] text-zinc-400">
+                      {r.paid_by === "account" ? (r.account_name ?? "Business") : "Passenger"}’s card{r.service === "delivery" && ", delivery"}
+                    </div>
+                  </td>
+                  <td className={`${td} text-right`}>{r.fare == null ? "" : plain(r.fare)}</td>
+                  <td className={`${td} text-right font-semibold`}>{plain(r.amount)}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr className="font-semibold">
+                <td className={td}>Total</td>
+                <td />
+                <td />
+                <td className={`${td} text-right`}>{cents(rides.reduce((s, r) => s + r.amount, 0), co.currency)}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      )}
+      <div className="flex justify-end">
+        <button onClick={onClose} className={button}>Close</button>
+      </div>
+    </Modal>
   );
 }
 
@@ -198,6 +287,8 @@ export function BillingDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const n = toCents(amount);
+  const [on, setOn] = useState(co.payback.on);
+  const [percent, setPercent] = useState(String(co.payback.percent));
 
   const save = async (go: () => Promise<{ ok: true } | { ok: false; error: string }>) => {
     setBusy(true);
@@ -273,6 +364,43 @@ export function BillingDialog({
           setLimit(slug, { companyId: co.company_id, from: co.limit, limit: n! }))}
       </Modal>
     );
+
+  if (open === "payback") {
+    const typed = /^\d{1,2}$/.test(percent.trim()) ? Number(percent) : 0;
+    const good = typed >= 1 && typed <= 50;
+    const changed = on !== co.payback.on || (on && typed !== co.payback.percent);
+    return (
+      <Modal onClose={onClose} label="Card rides pay towards the tab">
+        <div>
+          <h2 className="text-lg font-semibold">Card rides pay towards the tab</h2>
+          <p className="mt-1 text-zinc-400">For {co.company_name} only. The passenger and the driver never see it.</p>
+        </div>
+        <label className="flex min-h-11 items-center gap-2.5">
+          <input type="checkbox" checked={on} onChange={(e) => setOn(e.target.checked)} className="h-[18px] w-[18px] accent-indigo-600" />
+          On
+        </label>
+        {on && (
+          <label className="block">
+            <span className="mb-1.5 block">Most taken from one fare</span>
+            <span className="flex items-center gap-2">
+              <input inputMode="numeric" value={percent} onChange={(e) => setPercent(e.target.value)} className={`${input} !w-24`} maxLength={2} />
+              %, 50 at most
+            </span>
+          </label>
+        )}
+        {on && !good && <p role="alert" className="text-red-300">Type a whole number from 1 to 50.</p>}
+        {changed && (!on || good) && (
+          <p className={note}>
+            It applies <strong>right away</strong>, from the next card ride.
+            {!on ? " What card rides paid so far stays paid."
+              : typed !== co.payback.percent && co.card ? " The company gets an email with the new percent." : ""}
+          </p>
+        )}
+        {footer("Save", changed && (!on || good), () =>
+          setPayback(slug, { companyId: co.company_id, from: { on: co.payback.on, percent: co.payback.percent }, on, percent: on ? typed : co.payback.percent }))}
+      </Modal>
+    );
+  }
 
   if (open === "retry")
     return (

@@ -4,6 +4,7 @@ import { formatMoney } from "@/lib/money";
 /** One wording for the screens and the morning email. */
 export function paymentProblemText(p: PaymentProblem): { what: string; says: string } {
   const m = (n: number | null) => (n == null ? "nothing" : formatMoney(n / 100, p.currency ?? "CAD"));
+  const ride = p.ride?.ref ? `Ride ${p.ride.ref}` : "The ride";
   switch (p.problem) {
     case "unknown_payment":
       return { what: "A payment nothing explains", says: `Stripe took ${m(p.stripe)}. No charge on the tab matches it.` };
@@ -25,8 +26,22 @@ export function paymentProblemText(p: PaymentProblem): { what: string; says: str
       return { what: "A payment is disputed", says: `The company’s bank wants ${m(p.stripe)} back. Answer it at Stripe before the deadline.` };
     case "return_not_at_stripe":
       return { what: "Money the tab says went back", says: `The tab says ${m(p.tab)} went back. Stripe has no such refund or dispute.` };
+    case "ride_fee_differs":
+      return {
+        what: "The fee on a card ride differs",
+        says: `${ride}: Stripe took ${m(p.stripe)}. We have ${m(p.ride?.own ?? null)} as its fee${p.ride?.payback ? ` and ${m(p.ride.payback)} towards the tab` : ""}.`,
+      };
+    case "ride_fee_unknown":
+      return { what: "A fee no ride explains", says: `Stripe took ${m(p.stripe)} for Vellon on a card payment. No ride matches it.` };
+    case "ride_fee_missing":
+      return { what: "A fee Stripe does not have", says: `${ride}: we have ${m(p.tab)} taken for Vellon. Stripe has no fee on it.` };
+    case "ride_fee_returned_differs":
+      return { what: "A returned fee differs", says: `${ride}: Stripe sent ${m(p.stripe)} of Vellon’s fee back. We have ${m(p.tab)}.` };
   }
 }
+/** Paid on the company's own Stripe account, so there is no page on Vellon's to open: this id is for Stripe's search. */
+export const rideFeeId = (p: PaymentProblem): string | null =>
+  p.ride !== undefined ? (p.ref ?? p.intent) : null;
 /** The ones "Record it" puts right. */
 export const canRecordReturn = (p: PaymentProblem) =>
   (p.problem === "refund_not_on_tab" || p.problem === "dispute_lost_not_on_tab") && !!p.charge_id && !!p.ref && !!p.company_id && !!p.stripe;

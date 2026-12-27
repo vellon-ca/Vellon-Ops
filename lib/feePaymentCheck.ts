@@ -3,11 +3,14 @@
 // tab must be at Stripe, for the same amount, currency and company. Refunds and lost
 // disputes too.
 //
+// And on every card ride of the last weeks, the fee Stripe took for Vellon must be the ride's
+// own fee plus what the ride paid towards the tab (§14), both ways.
+//
 // It puts right one thing by itself: a payment Stripe has and the tab does not, when the
 // charge it belongs to is known. Everything else is for a person. It never moves money.
 //
 // No imports: Stripe and the database are handed in, so
-// mgcj-app/.claude/notes/company-fee-payment-check-test.mjs can run it on dev.
+// mgcj-app/.claude/notes/company-fee-payment-check-test.cjs can run it on dev.
 
 export type PaymentProblem = {
   problem:
@@ -17,13 +20,19 @@ export type PaymentProblem = {
     | "amount_differs" | "currency_differs" | "company_differs"
     | "refund_not_on_tab" | "dispute_lost_not_on_tab"
     | "dispute_open"         // answer it at Stripe; nothing on the tab changes yet
-    | "return_not_at_stripe"; // the tab says money went back, Stripe says no
+    | "return_not_at_stripe" // the tab says money went back, Stripe says no
+    | "ride_fee_differs"     // Stripe's fee is not the ride's own fee + what it paid towards the tab
+    | "ride_fee_unknown"     // Stripe took a fee that no ride explains
+    | "ride_fee_missing"     // the ride says a fee was taken, Stripe has none
+    | "ride_fee_returned_differs";
   company_id: string | null;
   company_name: string | null;
   charge_id: string | null;
   intent: string;
-  /** The refund or dispute, for the button that records it. */
+  /** The refund or dispute, for the button that records it. On a ride: Stripe's fee. */
   ref: string | null;
+  /** On the ride_fee_* ones. `tab` is then own + payback, or what the ride says went back. */
+  ride?: { ref: string | null; own: number; payback: number } | null;
   currency: string | null;
   /** Cents. */
   stripe: number | null;
@@ -35,6 +44,13 @@ export type PaymentCheckResult = { checked: number; added: { intent: string; com
 type Fact = {
   charge_id: string; company_id: string; company_name: string; currency: string; state: string;
   intent: string; at: string; paid: number | null; returns: { ref: string; amount: number }[];
+};
+type RideFacts = {
+  rides: {
+    ride_id: string; ride_ref: string | null; company_id: string; currency: string; intent: string; at: string | null;
+    own: number; returned: number; payback: number;
+  }[];
+  companies: { id: string; name: string; account: string }[];
 };
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any;
@@ -49,6 +65,8 @@ export type CheckDeps = {
 
 /** A dispute can arrive about four months after the payment. */
 const LOOK_BACK_DAYS = 180;
+/** A month and a bit: a problem stays in the morning email until someone has looked. */
+const RIDE_DAYS = 35;
 
 export async function checkFeePayments({ stripe, rpc, now = Date.now(), minAgeMs = 3_600_000 }: CheckDeps): Promise<PaymentCheckResult> {
   const since = now - LOOK_BACK_DAYS * 86_400_000;
@@ -142,6 +160,73 @@ export async function checkFeePayments({ stripe, rpc, now = Date.now(), minAgeMs
       if (!back.has(ref)) add("return_not_at_stripe", { ref, stripe: null, tab: amount });
   }
 
+  // Twice as long: after a crash the hourly job still has to find what a ride paid towards the tab.
+  const rides = await checkRideFees({ list, rpc, now, minAgeMs: minAgeMs * 2 });
+  checked += rides.checked;
+  problems.push(...rides.problems);
+
   await rpc("company_fee_payment_run_save", { p_checked: checked, p_added: added, p_problems: problems });
   return { checked, added, problems };
+}
+
+/** Nothing is put right here: each of these means money and a record disagree. */
+async function checkRideFees({ list, rpc, now, minAgeMs }: {
+  list: (path: string) => Promise<Json[]>; rpc: CheckDeps["rpc"]; now: number; minAgeMs: number;
+}): Promise<{ checked: number; problems: PaymentProblem[] }> {
+  const day = 86_400_000;
+  const since = now - RIDE_DAYS * day;
+  // Side by side, a week each: a page of 100 takes Stripe seconds.
+  const sec = (ms: number) => Math.floor(ms / 1000);
+  const weeks = Array.from({ length: Math.ceil(RIDE_DAYS / 7) }, (_, i) => since + i * 7 * day);
+  const fees = (await Promise.all(weeks.map((from, i) =>
+    list(`/application_fees?created[gte]=${sec(from)}${i < weeks.length - 1 ? `&created[lt]=${sec(from + 7 * day)}` : ""}&expand[]=data.charge`),
+  ))).flat();
+  const intentOf = (f: Json): string | null => {
+    const pi = f.charge?.payment_intent;
+    return (typeof pi === "string" ? pi : pi?.id) ?? null;
+  };
+
+  // Read after Stripe, so a ride paid meanwhile is only on our side, and too fresh to judge.
+  const facts = (await rpc("company_fee_ride_facts", {
+    p_since: new Date(since).toISOString(), p_intents: fees.map(intentOf).filter(Boolean),
+  })) as RideFacts;
+  const byIntent = new Map(facts.rides.map((r) => [r.intent, r]));
+  const nameOf = new Map(facts.companies.map((c) => [c.id, c.name]));
+  const byAccount = new Map(facts.companies.map((c) => [c.account, c]));
+
+  const problems: PaymentProblem[] = [];
+  const seen = new Set<string>();
+  let checked = 0;
+  for (const f of fees) {
+    const intent = intentOf(f);
+    if (intent) seen.add(intent);
+    if (now - f.created * 1000 < minAgeMs) continue;
+    checked++;
+    const r = intent ? byIntent.get(intent) : undefined;
+    const co = r ? { id: r.company_id, name: nameOf.get(r.company_id) } : byAccount.get(f.account);
+    const add = (problem: PaymentProblem["problem"], stripe: number, tab: number | null) =>
+      problems.push({
+        problem, company_id: co?.id ?? null, company_name: co?.name ?? null, charge_id: null, intent: intent ?? f.id, ref: f.id,
+        currency: f.currency.toUpperCase(), stripe, tab, at: new Date(f.created * 1000).toISOString(),
+        ride: r ? { ref: r.ride_ref, own: r.own, payback: r.payback } : null,
+      });
+    if (!r) { add("ride_fee_unknown", f.amount, null); continue; }
+    if (f.amount !== r.own + r.payback) add("ride_fee_differs", f.amount, r.own + r.payback);
+    if (f.currency.toUpperCase() !== r.currency) add("currency_differs", f.amount, r.own + r.payback);
+    if (f.amount_refunded !== r.returned) add("ride_fee_returned_differs", f.amount_refunded, r.returned);
+  }
+  for (const r of facts.rides) {
+    const expected = r.own + r.payback;
+    // Paid at or after `at`, so a ride inside the window has its fee inside it too.
+    if (seen.has(r.intent) || expected <= 0 || !r.at) continue;
+    const at = new Date(r.at).getTime();
+    if (at < since || now - at < minAgeMs) continue;
+    checked++;
+    problems.push({
+      problem: "ride_fee_missing", company_id: r.company_id, company_name: nameOf.get(r.company_id) ?? null, charge_id: null,
+      intent: r.intent, ref: null, currency: r.currency, stripe: 0, tab: expected, at: r.at,
+      ride: { ref: r.ride_ref, own: r.own, payback: r.payback },
+    });
+  }
+  return { checked, problems };
 }

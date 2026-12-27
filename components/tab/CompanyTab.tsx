@@ -193,7 +193,7 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
         </section>
       )}
 
-      {co && <PaymentsTable co={co} />}
+      {co && <PaymentsTable slug={slug} co={co} />}
 
       {month && (
         <section className="space-y-3">

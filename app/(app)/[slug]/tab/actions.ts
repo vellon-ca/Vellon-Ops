@@ -3,7 +3,7 @@
 import { requirePlatformOwner } from "@/lib/auth/guard";
 import { loadSpoke, spokeFunction } from "@/lib/connectors/spoke";
 import { writeAudit } from "@/lib/audit";
-import { cashRpc, invoiceStates, runPaymentCheck, settleInvoices, tabRpc, type CashCompany, type CashRow, type Parts, type TabCompany, type TabLine, type TabOverview } from "@/lib/tab";
+import { cashRpc, invoiceStates, runPaymentCheck, settleInvoices, tabRpc, type CashCompany, type CashRow, type PaybackRide, type Parts, type TabCompany, type TabLine, type TabOverview } from "@/lib/tab";
 
 type Result<T> = { ok: true; data: T } | { ok: false; error: string };
 export type TabLines = { time_zone: string; total: number; lines: TabLine[] };
@@ -264,6 +264,41 @@ export async function setLimit(
       console.error("[tab] limit email left for the hourly job:", e),
     );
     return { ok: true, data: null };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** Applies at once, to the next fare. */
+export async function setPayback(
+  slug: string,
+  input: { companyId: string; from: { on: boolean; percent: number }; on: boolean; percent: number },
+): Promise<Result<null>> {
+  const owner = await requirePlatformOwner();
+  if (!Number.isInteger(input.percent) || input.percent < 1 || input.percent > 50)
+    return { ok: false, error: "Enter a whole number from 1 to 50." };
+  try {
+    const spoke = await loadSpoke(slug);
+    await tabRpc(spoke, "company_fee_set_payback", { p_company: input.companyId, p_on: input.on, p_percent: input.percent });
+    await writeAudit({
+      actorUserId: owner.id, projectSlug: spoke.slug, action: "tab.payback", target: input.companyId,
+      before: input.from, after: { on: input.on, percent: input.percent },
+    });
+    // A new percent is told by email now. If this fails the hourly job sends it.
+    await spokeFunction(spoke, "company-fee-charge", { action: "emails", company: input.companyId }).catch((e) =>
+      console.error("[tab] payback email left for the hourly job:", e),
+    );
+    return { ok: true, data: null };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function getPaybackRides(slug: string, input: { companyId: string; month: string }): Promise<Result<PaybackRide[]>> {
+  await requirePlatformOwner();
+  try {
+    const data = await tabRpc<PaybackRide[]>(await loadSpoke(slug), "company_fee_payback_rides", { p_company: input.companyId, p_month: input.month });
+    return { ok: true, data };
   } catch (e) {
     return fail(e);
   }
