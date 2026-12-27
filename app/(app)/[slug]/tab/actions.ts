@@ -151,6 +151,50 @@ export async function setCharging(slug: string, input: { companyId: string; on: 
   }
 }
 
+const RETRY_REFUSED: Record<string, string> = {
+  amount_changed: "What they owe has changed. Close this and look at the new amount.",
+  busy: "A payment is already in progress. Look again in a few minutes.",
+  not_due: "Nothing is overdue any more.",
+  nothing_owed: "Nothing is owed any more.",
+  card_finished: "This card cannot be used any more. They have to add another one.",
+  card_worn: "This card was declined too many times. They have to add another one.",
+  card_confirm: "Their bank wants them to confirm it. Only Pay now in their dashboard works.",
+  no_card: "They have no card.",
+  off: "Charging is paused for this company.",
+};
+
+/** Charges what the window showed, never more. A click by Vellon does not move the 7 days. */
+export async function tryCardAgain(slug: string, input: { companyId: string; amount: number }): Promise<Result<null>> {
+  const owner = await requirePlatformOwner();
+  if (!wholeCents(input.amount)) return { ok: false, error: "Nothing to charge." };
+  try {
+    const spoke = await loadSpoke(slug);
+    const unknown = "Stripe’s answer is not known yet. Look again in a few minutes before anything else.";
+    let r: { state?: string; reason?: string; code?: string; amount?: number } | null = null;
+    try {
+      r = await spokeFunction(spoke, "company-fee-charge", { action: "retry", company: input.companyId, amount: input.amount }, 50_000);
+    } finally {
+      // Also when no answer came back: the card may have been charged.
+      await writeAudit({
+        actorUserId: owner.id, projectSlug: spoke.slug, action: "tab.retry", target: input.companyId,
+        after: { asked: input.amount, state: r?.state ?? "no answer", code: r?.code ?? r?.reason ?? null, charged: r?.state === "paid" ? r.amount : 0 },
+      });
+    }
+    if (r?.state === "paid") {
+      await tabRpc<TabOverview>(spoke, "company_fee_overview")
+        .then((o) => settleInvoices(spoke, o.months))
+        .catch((e) => console.error("[tab] invoices not settled:", e));
+      return { ok: true, data: null };
+    }
+    if (r?.state === "declined") return { ok: false, error: `Declined again (${r.code ?? "no reason given"}). Nothing was charged.` };
+    if (r?.state === "cancelled") return { ok: false, error: "Nothing was charged. Try once more." };
+    if (r?.state === "refused") return { ok: false, error: RETRY_REFUSED[r.reason ?? ""] ?? "It could not be charged." };
+    return { ok: false, error: unknown };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
 /** Applies at once. */
 export async function setLimit(
   slug: string,

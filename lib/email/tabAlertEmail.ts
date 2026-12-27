@@ -76,9 +76,11 @@ export function buildTabAlert(
     }
     if (payments.length > 20) items.push(`And ${payments.length - 20} more payments.`);
     const nameOf = (id: string) => tab.months.find((m) => m.company_id === id)?.company_name ?? "A company";
-    for (const b of tab.billing.filter((x) => x.charge?.state === "failed")) {
+    for (const b of tab.billing.filter((x) => x.failing)) {
       subject ||= `The tab: ${nameOf(b.company_id)}’s card was declined`;
-      items.push(`<strong>${esc(nameOf(b.company_id))}</strong><br>Its card was declined, and what it owes is not paid.`);
+      items.push(`<strong>${esc(nameOf(b.company_id))}</strong><br>Its card was declined, and what it owes is not paid. ${
+        b.failing!.day <= 7 ? `Day ${b.failing!.day} of 7.` : `${b.failing!.day} days now.`
+      }${b.failing!.next_try || b.failing!.card === "new" ? "" : " It is not tried again by itself."}`);
     }
     for (const i of invoices) {
       subject ||= "The tab: an invoice did not go out";
