@@ -9,13 +9,31 @@ import { paymentProblemText } from "@/lib/feePaymentText";
 const esc = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
+export type CompanyEmailProblem = {
+  company_id: string;
+  company_name: string;
+  problem: "not_sent" | "no_admin";
+  kind?: "first_charge" | "receipt" | "declined" | "limit";
+  error?: string | null;
+};
+const EMAIL_KIND = { first_charge: "first charge notice", receipt: "receipt", declined: "declined card email", limit: "limit change email" };
+
 export function buildTabAlert(
   spokeName: string,
   url: string,
   /** The tab, or why it could not be read. */
   tab: TabOverview | { failed: string },
-  /** Why the payments could not be compared with Stripe, or null. */
-  paymentsFailed: string | null = null,
+  {
+    paymentsFailed = null,
+    invoices = [],
+    emails = [],
+  }: {
+    /** Why the payments could not be compared with Stripe, or null. */
+    paymentsFailed?: string | null;
+    /** Invoices that did not go out, and why. */
+    invoices?: string[];
+    emails?: CompanyEmailProblem[];
+  } = {},
   now = Date.now(),
 ): { subject: string; html: string } | null {
   const items: string[] = [];
@@ -61,6 +79,19 @@ export function buildTabAlert(
     for (const b of tab.billing.filter((x) => x.charge?.state === "failed")) {
       subject ||= `The tab: ${nameOf(b.company_id)}’s card was declined`;
       items.push(`<strong>${esc(nameOf(b.company_id))}</strong><br>Its card was declined, and what it owes is not paid.`);
+    }
+    for (const i of invoices) {
+      subject ||= "The tab: an invoice did not go out";
+      items.push(`<strong>An invoice did not go out.</strong><br>${esc(i)}`);
+    }
+    for (const e of emails.slice(0, 20)) {
+      subject ||= `The tab: ${e.company_name} ${e.problem === "no_admin" ? "has nobody to email" : "did not get an email"}`;
+      items.push(
+        `<strong>${esc(e.company_name)}</strong><br>` +
+          (e.problem === "no_admin"
+            ? "No active admin with an email address, so its card is not charged automatically."
+            : `Its ${EMAIL_KIND[e.kind!]} did not go out: ${esc(e.error ?? "no answer yet")}`),
+      );
     }
     const ran = tab.runs[0]?.ran_at;
     if (checkIsLate(ran, now)) {

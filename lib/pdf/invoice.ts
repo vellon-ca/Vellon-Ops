@@ -110,6 +110,8 @@ export type InvoicePdfInput = {
   corrections?: { amount: number; count: number } | null;
   /** amountDue + tax. Equals amountDue when there is no tax. */
   totalDue: number;
+  /** What is already paid of totalDue, and what is left. Absent = a month before the tab. */
+  payments?: { rows: { label: string; amount: number }[]; left: number } | null;
   vellon: {
     legalName: string | null;
     // No business number: 8-4 asks for the GST/HST registration number, which
@@ -388,7 +390,9 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
   }
 
   // The totals stay together: rule, up to four rows, the amount due, the terms.
-  room(22 + 18 * 5 + 6 + 16);
+  const pay = input.payments ?? null;
+  const paid = !!pay && pay.left === 0;
+  room(22 + 18 * (5 + (pay ? pay.rows.length + 1 : 0)) + 6 + 16);
   y -= 22;
   rule(y, rgb(0.8, 0.8, 0.8));
 
@@ -420,13 +424,24 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
     y -= 6;
   }
   y -= 18;
-  draw(input.currency === "CAD" ? "Amount due" : `Amount due (${input.currency})`, left + 6, y, { size: 13, font: bold });
-  draw(money(input.totalDue), right - 6, y, { size: 13, font: bold, align: "right" });
+  const inCurrency = (s: string) => (input.currency === "CAD" ? s : `${s} (${input.currency})`);
+  if (pay && pay.rows.length > 0) {
+    row(inCurrency("Total"), money(input.totalDue), true);
+    for (const p of pay.rows) {
+      y -= 18;
+      row(p.label, money(p.amount));
+    }
+    y -= 22;
+  }
+  draw(inCurrency(pay && pay.rows.length > 0 ? "Left to pay" : "Amount due"), left + 6, y, { size: 13, font: bold });
+  draw(money(pay ? pay.left : input.totalDue), right - 6, y, { size: 13, font: bold, align: "right" });
 
   // Terms of payment (8-4). Card fees need none: they are already paid.
   y -= 16;
   draw(
-    input.totalDue > 0
+    paid && input.totalDue > 0
+      ? "Paid in full. Card-fare fees were paid at the time of each charge."
+      : input.totalDue > 0
       ? input.account && input.account.rideCount > 0
         ? "Terms: cash-fare and account-ride fees are due on receipt. Card-fare fees were paid at the time of each charge."
         : "Terms: cash-fare fees are due on receipt. Card-fare fees were paid at the time of each charge."
@@ -440,7 +455,7 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<Uint8Arra
   rule(y);
 
   // ── Payment instructions — omitted entirely if not yet configured ─────
-  if (input.vellon.paymentInstructions) {
+  if (input.vellon.paymentInstructions && !paid) {
     const width = regular.widthOfTextAtSize(input.vellon.paymentInstructions, 10);
     room(20 + 14 + 14 * Math.ceil((width * 1.1) / W));
     y -= 20;

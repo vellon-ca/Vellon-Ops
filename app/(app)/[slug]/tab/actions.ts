@@ -1,7 +1,7 @@
 "use server";
 
 import { requirePlatformOwner } from "@/lib/auth/guard";
-import { loadSpoke } from "@/lib/connectors/spoke";
+import { loadSpoke, spokeFunction } from "@/lib/connectors/spoke";
 import { writeAudit } from "@/lib/audit";
 import { invoiceStates, runPaymentCheck, settleInvoices, tabRpc, type Parts, type TabCompany, type TabLine, type TabOverview } from "@/lib/tab";
 
@@ -165,6 +165,10 @@ export async function setLimit(
       actorUserId: owner.id, projectSlug: spoke.slug, action: "tab.limit", target: input.companyId,
       before: { limit: input.from }, after: { limit: input.limit },
     });
+    // The company is told now. If this fails the hourly job sends it, before any charge.
+    await spokeFunction(spoke, "company-fee-charge", { action: "emails", company: input.companyId }).catch((e) =>
+      console.error("[tab] limit email left for the hourly job:", e),
+    );
     return { ok: true, data: null };
   } catch (e) {
     return fail(e);

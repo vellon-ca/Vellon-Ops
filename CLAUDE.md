@@ -59,6 +59,9 @@ Don't assume future spokes share mgcj's schema — the connector pattern exists 
     It has no imports so mgcj-app's `company-fee-payment-check-test.cjs` can run it. It records only a payment the tab missed.
   - From the tab's first month nobody marks an invoice paid: payments are recorded on the tab, and `settleInvoices()` marks a sent
     invoice paid once they cover its month.
+  - `lib/invoices.ts` makes and sends invoices, by hand and by itself (`runDueInvoices()`: `api/cron/fee-invoices`, called by mgcj's hourly
+    charge job, and `tab-alert`). **It does not check who is asking: never export it from a "use server" file.** Tested by mgcj-app's
+    `ops-invoice-auto-test.cjs`, with the hub in memory.
   - Never raise SQLSTATE `40001` from a function called through PostgREST: it retries until it times out.
 - **`health/`** — system health checks against the mgcj project: pg_cron job status/failures, table bloat (`cron.job_run_details`/`net._http_response` — see the root CLAUDE.md's "Supabase DB size" note), and a set of ad hoc "detector" queries (`Detector` type) for data-consistency issues.
 - **`configuration/`** — `platform_settings` (legal name, business number, HST number, mailing address, payment instructions) — feeds directly into invoice PDFs, see below.

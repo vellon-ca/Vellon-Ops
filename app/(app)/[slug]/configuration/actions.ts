@@ -4,14 +4,9 @@ import { requirePlatformOwner } from "@/lib/auth/guard";
 import { supabaseAdmin } from "@/lib/supabase/admin";
 import { writeAudit } from "@/lib/audit";
 import { loadSpoke, spokeSupabase } from "@/lib/connectors/spoke";
+import { readPlatformSettings, type PlatformSettings } from "@/lib/platformSettings";
 
-export type PlatformSettings = {
-  legalName: string | null;
-  businessNumber: string | null;
-  hstNumber: string | null;
-  mailingAddress: string | null;
-  paymentInstructions: string | null;
-};
+export type { PlatformSettings };
 
 type Result<T> = { ok: true; data: T } | { ok: false; error: string };
 
@@ -24,23 +19,7 @@ type Result<T> = { ok: true; data: T } | { ok: false; error: string };
 export async function getPlatformSettings(): Promise<Result<PlatformSettings>> {
   await requirePlatformOwner();
 
-  const { data, error } = await supabaseAdmin
-    .from("platform_settings")
-    .select("legal_name, business_number, hst_number, mailing_address, payment_instructions")
-    .eq("id", 1)
-    .maybeSingle();
-  if (error) return { ok: false, error: error.message };
-
-  return {
-    ok: true,
-    data: {
-      legalName: data?.legal_name ?? null,
-      businessNumber: data?.business_number ?? null,
-      hstNumber: data?.hst_number ?? null,
-      mailingAddress: data?.mailing_address ?? null,
-      paymentInstructions: data?.payment_instructions ?? null,
-    },
-  };
+  return readPlatformSettings();
 }
 
 export async function updatePlatformSettings(
