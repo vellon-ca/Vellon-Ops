@@ -1,9 +1,10 @@
 import "server-only";
 import { supabaseAdmin } from "@/lib/supabase/admin";
-import { spokeSupabase, type Spoke } from "@/lib/connectors/spoke";
+import { spokeStripeGet, spokeSupabase, type Spoke } from "@/lib/connectors/spoke";
+import { checkFeePayments, type PaymentCheckResult, type PaymentProblem } from "@/lib/feePaymentCheck";
 
 // The tab: what each company owes Vellon on cash and business-account rides.
-// It lives on the spoke (mgcj 20261226010000 + 20261226020000), written only by
+// It lives on the spoke (mgcj 20261226010000 to 20261229000000), written only by
 // its company_fee_* functions. Every amount is a whole number of cents, and none
 // is worked out here: the database does it, and this file only passes it on.
 
@@ -38,6 +39,46 @@ export type TabMonth = {
   total: number;
   lines: number;
   closed: boolean;
+  /** Payments cover the oldest month first. */
+  paid: boolean;
+};
+
+export type CardLabel = { brand: string | null; last4: string | null };
+export type PaymentRun = { ran_at: string; checked: number; added: number; problems: number };
+export type TabBilling = {
+  company_id: string;
+  /** false = Vellon paused it. */
+  charging: boolean;
+  limit: number;
+  card: CardLabel | null;
+  charge: { state: "open" | "failed"; tried_at: string | null } | null;
+};
+export type TabPayment = {
+  id: string;
+  kind: "card_charge" | "payment_received" | "charge_returned";
+  at: string;
+  /** Below zero = it went back to the company. */
+  amount: number;
+  reason: string | null;
+  by: string | null;
+  source: "normal" | "automatic" | "person";
+  why: "limit" | "month_end" | "pay_now" | null;
+  brand: string | null;
+  last4: string | null;
+  intent: string | null;
+};
+export type TabCompany = {
+  company_id: string;
+  company_name: string;
+  currency: string;
+  time_zone: string;
+  demo: boolean;
+  balance: number;
+  charging: boolean;
+  limit: number;
+  card: (CardLabel & { exp_month: number | null; exp_year: number | null }) | null;
+  charge: { id: string; state: "open" | "failed"; amount: number; held: number; error: string | null; tried_at: string | null } | null;
+  payments: TabPayment[];
 };
 
 export type TabRun = { ran_at: string; lines_checked: number; added: number; problems: number };
@@ -48,6 +89,12 @@ export type TabOverview = {
   months: TabMonth[];
   problems: TabProblem[];
   runs: TabRun[];
+  /** Everything on the tab less every payment. */
+  balances: { company_id: string; currency: string; balance_cents: number }[];
+  billing: TabBilling[];
+  /** From the last run against Stripe. null = it has never run. */
+  payment_problems: PaymentProblem[] | null;
+  payment_runs: PaymentRun[];
 };
 
 export type TabLine = {
@@ -94,7 +141,7 @@ export async function tabRpc<T>(spoke: Spoke, fn: string, args: Record<string, u
   if (error) {
     if (error.code === "PGRST202")
       throw new TabNotInstalled(
-        `The tab is not on "${spoke.name}" yet: apply mgcj migrations 20261226010000 and 20261226020000 there.`,
+        `The tab is not on "${spoke.name}" yet: apply mgcj migrations 20261226010000 to 20261229000000 there.`,
       );
     throw new Error(error.message);
   }
@@ -112,16 +159,46 @@ export const checkIsLate = (ranAt: string | undefined, now = Date.now()) =>
  */
 export async function tabBadge(spoke: Spoke): Promise<string | null> {
   const db = spokeSupabase(spoke);
-  const [settings, run] = await Promise.all([
+  const [settings, run, payments] = await Promise.all([
     db.from("company_fee_settings").select("starts_on").maybeSingle(),
     db.from("company_fee_check_runs").select("ran_at, problems").order("ran_at", { ascending: false }).limit(1).maybeSingle(),
+    db.from("company_fee_payment_runs").select("problems").order("ran_at", { ascending: false }).limit(1).maybeSingle(),
   ]);
   if (settings.error?.code === "PGRST205") return null;
-  if (settings.error || run.error) return "!";
+  if (settings.error || run.error || payments.error) return "!";
   if (!settings.data?.starts_on) return null;
   if (checkIsLate(run.data?.ran_at)) return "!";
-  const n = (run.data?.problems as unknown[]).length;
+  const n = (run.data?.problems as unknown[]).length + ((payments.data?.problems as unknown[] | undefined)?.length ?? 0);
   return n > 0 ? String(n) : null;
+}
+
+/** Compares the tab with Vellon's own Stripe account and stores the result. Throws when Stripe cannot be read. */
+export const runPaymentCheck = (spoke: Spoke): Promise<PaymentCheckResult> =>
+  checkFeePayments({ stripe: (path) => spokeStripeGet(spoke, path), rpc: (fn, args) => tabRpc(spoke, fn, args) });
+
+/**
+ * A sent invoice becomes paid when the tab's payments cover its month. Nobody marks one
+ * paid by hand: the payment is recorded once, on the tab. Prod only, like every hub write.
+ */
+export async function settleInvoices(spoke: Spoke, months: TabMonth[]): Promise<void> {
+  if (spoke.environment !== "prod") return;
+  for (const m of months) {
+    if (!m.paid || !m.closed) continue;
+    const { error } = await supabaseAdmin
+      .from("invoices")
+      .update({ status: "paid", paid_at: new Date().toISOString() })
+      .eq("project_slug", spoke.slug)
+      .eq("company_id", m.company_id)
+      .eq("period_month", m.month)
+      .eq("status", "sent");
+    if (error) throw new Error(error.message);
+  }
+}
+
+/** The tab's first month here, or null: before it, invoices are still marked paid by hand. */
+export async function tabStartsOn(spoke: Spoke): Promise<string | null> {
+  const { data } = await spokeSupabase(spoke).from("company_fee_settings").select("starts_on").maybeSingle();
+  return data?.starts_on ?? null;
 }
 
 /** Invoice status per `company|month`, from the hub. */

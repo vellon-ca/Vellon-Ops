@@ -1,6 +1,7 @@
 import "server-only";
 import { formatMoney } from "@/lib/money";
 import { checkIsLate, type TabOverview } from "@/lib/tab";
+import { paymentProblemText } from "@/lib/feePaymentText";
 
 // The morning email about the tab. Sent only when something is wrong, and every
 // morning until it is not. null = all well, no email.
@@ -13,6 +14,8 @@ export function buildTabAlert(
   url: string,
   /** The tab, or why it could not be read. */
   tab: TabOverview | { failed: string },
+  /** Why the payments could not be compared with Stripe, or null. */
+  paymentsFailed: string | null = null,
   now = Date.now(),
 ): { subject: string; html: string } | null {
   const items: string[] = [];
@@ -42,6 +45,23 @@ export function buildTabAlert(
       }
       if (tab.problems.length > 20) items.push(`And ${tab.problems.length - 20} more.`);
     }
+    // When the comparison failed, the stored problems are yesterday's: say that instead.
+    const payments = paymentsFailed ? [] : (tab.payment_problems ?? []);
+    if (paymentsFailed) {
+      subject ||= "The tab: payments could not be compared with Stripe";
+      items.push(`<strong>Payments could not be compared with Stripe.</strong><br>${esc(paymentsFailed)}`);
+    }
+    for (const p of payments.slice(0, 20)) {
+      subject ||= `The tab: ${payments.length} payment${payments.length === 1 ? "" : "s"} to look at`;
+      const t = paymentProblemText(p);
+      items.push(`<strong>${esc(p.company_name ?? "Unknown company")}: ${esc(t.what)}</strong><br>${esc(t.says)}`);
+    }
+    if (payments.length > 20) items.push(`And ${payments.length - 20} more payments.`);
+    const nameOf = (id: string) => tab.months.find((m) => m.company_id === id)?.company_name ?? "A company";
+    for (const b of tab.billing.filter((x) => x.charge?.state === "failed")) {
+      subject ||= `The tab: ${nameOf(b.company_id)}’s card was declined`;
+      items.push(`<strong>${esc(nameOf(b.company_id))}</strong><br>Its card was declined, and what it owes is not paid.`);
+    }
     const ran = tab.runs[0]?.ran_at;
     if (checkIsLate(ran, now)) {
       subject ||= "The tab: the nightly check did not run";
@@ -57,7 +77,6 @@ export function buildTabAlert(
     html: `
   <div style="font-family: -apple-system, Helvetica, Arial, sans-serif; max-width: 520px; margin: 0 auto; color: #18181b; font-size: 16px; line-height: 1.5;">
     ${items.map((i) => `<div style="border: 1px solid #d4d4d8; border-radius: 8px; padding: 16px; margin: 16px 0;">${i}</div>`).join("")}
-    <p>No amount on the tab was changed.</p>
     <p><a href="${url}" style="display: inline-block; padding: 12px 18px; border-radius: 6px; background: #4338ca; color: #ffffff; font-weight: 600; text-decoration: none;">Look at it in Vellon Ops</a></p>
     <p style="color: #52525b; font-size: 14px;">You get this email every morning until it is fixed.</p>
   </div>`,

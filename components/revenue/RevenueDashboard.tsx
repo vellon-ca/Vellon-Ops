@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState, useTransition } from "react";
 import {
   getRevenueOverview,
@@ -1489,7 +1490,12 @@ function InvoiceSection({ slug }: { slug: string }) {
                           Sending not available
                         </span>
                       ))}
-                    {inv.status === "sent" && (
+                    {inv.status === "sent" && inv.on_tab && (
+                      <Link href={`/${slug}/tab/${inv.company_id}`} className="self-center text-xs text-accent hover:underline">
+                        Record a payment on the tab
+                      </Link>
+                    )}
+                    {inv.status === "sent" && !inv.on_tab && (
                       <ActBtn onClick={() => setStatus(inv.id, "paid")}>
                         Mark paid
                       </ActBtn>

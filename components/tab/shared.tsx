@@ -15,6 +15,12 @@ export const primary =
 /** Whole cents on screen, e.g. "-$0.50". */
 export const cents = (n: number, currency: string) => formatMoney(n / 100, currency);
 
+/** "1.50" -> 150. Text only, never a float; anything else is null. */
+export function toCents(text: string): number | null {
+  const m = /^(\d{1,7})(?:\.(\d{1,2}))?$/.exec(text.trim());
+  return m ? Number(m[1]) * 100 + Number((m[2] ?? "").padEnd(2, "0")) : null;
+}
+
 export const monthName = (month: string) =>
   new Date(`${month}T00:00:00Z`).toLocaleDateString("en-CA", { month: "long", year: "numeric", timeZone: "UTC" });
 

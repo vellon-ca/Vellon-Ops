@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fixProblem,
   getTab,
+  getTabCompany,
   getTabLines,
   previewCorrection,
   saveCorrection,
@@ -13,18 +14,14 @@ import {
   type TabData,
   type TabLines,
 } from "@/app/(app)/[slug]/tab/actions";
-import type { TabLine, TabProblem } from "@/lib/tab";
+import type { TabCompany, TabLine, TabProblem } from "@/lib/tab";
+import { BillingCards, BillingDialog, PaymentProblems, PaymentsTable, type Dialog } from "./Payments";
 import { InvoiceState } from "./TabDashboard";
-import { Modal, button, card, cents, dayIn, describeProblem, input, monthName, owedByCurrency, primary } from "./shared";
+import { Modal, button, card, cents, dayIn, describeProblem, input, monthName, primary, toCents } from "./shared";
 
 const th = "px-4 py-2.5 font-medium";
 const td = "px-4 py-2.5 align-top";
 
-/** "1.50" -> 150. Text only, never a float; anything else is null. */
-function toCents(text: string): number | null {
-  const m = /^(\d{1,7})(?:\.(\d{1,2}))?$/.exec(text.trim());
-  return m ? Number(m[1]) * 100 + Number((m[2] ?? "").padEnd(2, "0")) : null;
-}
 const plain = (n: number) => (n / 100).toFixed(2);
 
 export function CompanyTab({ slug, companyId }: { slug: string; companyId: string }) {
@@ -35,20 +32,22 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
   const [error, setError] = useState<string | null>(null);
   const [fixing, setFixing] = useState<TabProblem | null>(null);
   const [correcting, setCorrecting] = useState<TabLine | null>(null);
+  const [co, setCo] = useState<TabCompany | null>(null);
+  const [dialog, setDialog] = useState<Dialog>(null);
 
   const months = (data?.months ?? []).filter((m) => m.company_id === companyId);
   const problems = (data?.problems ?? []).filter((p) => p.company_id === companyId);
+  const payProblems = (data?.payment_problems ?? []).filter((p) => p.company_id === companyId);
   const month = picked ?? months[0]?.month ?? null;
-  const name = months[0]?.company_name ?? problems[0]?.company_name ?? "Company";
-  const currency = months[0]?.currency ?? problems[0]?.currency ?? "CAD";
+  const name = co?.company_name ?? months[0]?.company_name ?? "Company";
+  const currency = co?.currency ?? months[0]?.currency ?? "CAD";
 
   const load = useCallback(async () => {
-    const res = await getTab(slug);
-    if (res.ok) {
-      setData(res.data);
-      setError(null);
-    } else setError(res.error);
-  }, [slug]);
+    const [res, own] = await Promise.all([getTab(slug), getTabCompany(slug, companyId)]);
+    if (res.ok) setData(res.data);
+    if (own.ok) setCo(own.data);
+    setError(!res.ok ? res.error : !own.ok ? own.error : null);
+  }, [slug, companyId]);
 
   // Only the latest request may land: a slow month must not replace a newer one.
   const latest = useRef(0);
@@ -74,16 +73,12 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
   const done = () => {
     setFixing(null);
     setCorrecting(null);
+    setDialog(null);
     load();
     router.refresh();
   };
 
   const shown = lines && lines.month === month ? lines.data : null;
-  const owed = owedByCurrency(
-    months
-      .filter((m) => data!.invoices[`${companyId}|${m.month}`] !== "paid")
-      .map((m) => ({ currency: m.currency, amount: m.total })),
-  );
   const problemOf = (l: TabLine) => problems.find((p) => p.line_id === l.id);
   const sum = (k: "fee" | "booking" | "tax" | "total") => (shown?.lines ?? []).reduce((s, l) => s + l[k], 0);
   const fares = (shown?.lines ?? []).reduce((s, l) => s + (l.fare ?? 0), 0);
@@ -94,7 +89,10 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
         <Link href={`/${slug}/tab`} className="text-sm text-indigo-300 underline hover:text-indigo-200">
           &larr; All companies
         </Link>
-        <h1 className="mt-2 text-xl font-semibold text-zinc-100">{name}</h1>
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-xl font-semibold text-zinc-100">{name}</h1>
+          {co && <button onClick={() => setDialog("payment")} className={button}>Record a payment</button>}
+        </div>
       </div>
 
       {error && (
@@ -134,16 +132,14 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
         </section>
       )}
 
+      {co && <PaymentProblems slug={slug} problems={payProblems} timeZone={co.time_zone} onDone={done} />}
+      {co && <BillingCards co={co} onOpen={setDialog} />}
+
       {data && months.length === 0 && <p className={`${card} p-4 text-sm text-zinc-300`}>No lines yet.</p>}
 
       {months.length > 0 && (
         <section className="space-y-3">
-          <div className="flex flex-wrap items-baseline justify-between gap-3">
-            <h2 className="font-semibold text-zinc-100">Months</h2>
-            <p className="text-sm text-zinc-300">
-              Owed now <strong className="ml-1.5 text-xl text-zinc-100">{owed.join(" + ") || cents(0, currency)}</strong>
-            </p>
-          </div>
+          <h2 className="font-semibold text-zinc-100">Months</h2>
           <div className={`${card} overflow-x-auto`}>
             <table className="w-full min-w-[560px] text-left text-sm tabular-nums">
               <thead>
@@ -175,7 +171,7 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
                       {!m.closed && !data!.invoices[`${companyId}|${m.month}`] && m === months[0] ? (
                         <span className="text-zinc-400">After the month ends</span>
                       ) : (
-                        <InvoiceState state={data!.invoices[`${companyId}|${m.month}`] ?? "none"} />
+                        <InvoiceState state={data!.invoices[`${companyId}|${m.month}`] ?? "none"} covered={m.paid} />
                       )}
                     </td>
                   </tr>
@@ -185,6 +181,8 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
           </div>
         </section>
       )}
+
+      {co && <PaymentsTable co={co} />}
 
       {month && (
         <section className="space-y-3">
@@ -265,6 +263,9 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
         </section>
       )}
 
+      {co && dialog && (
+        <BillingDialog slug={slug} co={co} open={dialog} onClose={() => setDialog(null)} onDone={done} />
+      )}
       {fixing && <FixDialog slug={slug} problem={fixing} onClose={() => setFixing(null)} onDone={done} />}
       {correcting && shown && (
         <CorrectDialog

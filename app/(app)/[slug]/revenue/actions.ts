@@ -19,7 +19,7 @@ import { buildInvoicePdf, type InvoiceAccountSection, type InvoiceTaxLine } from
 import { buildInvoiceEmailHtml } from "@/lib/email/invoiceEmail";
 import { documentMoney, sortCurrencies } from "@/lib/money";
 import { fetchCadRates, type CadRates } from "@/lib/fx";
-import { closeTabMonth, tabRpc, TabNotInstalled, type TabInvoice } from "@/lib/tab";
+import { closeTabMonth, tabRpc, tabStartsOn, TabNotInstalled, type TabInvoice } from "@/lib/tab";
 
 const RESEND_FROM_ADDRESS = "Vellon <billing@vellon.ca>";
 
@@ -990,6 +990,8 @@ export type Invoice = {
   // signed and PRE-TAX, INCLUDED in amount_due; their tax is in tax_amount. NULL = none.
   correction_total: number | null;
   correction_count: number | null;
+  /** Not a column. Its month is on the tab, so its payment is recorded there. */
+  on_tab: boolean;
 };
 
 export async function listInvoices(
@@ -1009,7 +1011,8 @@ export async function listInvoices(
   if (input.month) q = q.eq("period_month", monthBounds(input.month).first);
   const { data, error } = await q;
   if (error) return { ok: false, error: missingMigrationMsg(error) ?? error.message };
-  const invoices = (data ?? []) as Invoice[];
+  const startsOn = await tabStartsOn(spoke);
+  const invoices = ((data ?? []) as Invoice[]).map((i) => ({ ...i, on_tab: !!startsOn && i.period_month >= startsOn }));
   if (invoices.some((i) => !i.currency))
     return {
       ok: false,
@@ -1481,6 +1484,14 @@ export async function updateInvoiceStatus(
     const b = blocked(e);
     if (b) return b;
     throw e;
+  }
+  if (input.status === "paid") {
+    const [startsOn, { data: inv }] = await Promise.all([
+      tabStartsOn(spoke),
+      supabaseAdmin.from("invoices").select("period_month").eq("id", input.id).maybeSingle(),
+    ]);
+    if (startsOn && inv && inv.period_month >= startsOn)
+      return { ok: false, error: "Record the payment on the tab. The invoice is then marked paid by itself." };
   }
   // Marking one sent or paid by hand is sending it: the month closes the same way.
   if (input.status === "sent" || input.status === "paid") {
