@@ -301,6 +301,7 @@ function Stat({ label, values }: { label: string; values: string[] }) {
 function CardState({ b }: { b: TabData["billing"][number] | undefined }) {
   if (!b?.card) return <span className="text-amber-300">No card yet</span>;
   if (!b.charging) return <span className="text-amber-300">Paused</span>;
+  if (b.failing) return <span className="text-red-300">Not paid, day {b.failing.day}</span>;
   if (b.charge?.state === "failed")
     return <span className="text-red-300">Declined{b.charge.tried_at && ` ${dayIn(b.charge.tried_at, "America/Halifax")}`}</span>;
   return <span className="text-zinc-300">{cardName(b.card)}</span>;

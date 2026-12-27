@@ -4,7 +4,7 @@ import { spokeStripeGet, spokeSupabase, type Spoke } from "@/lib/connectors/spok
 import { checkFeePayments, type PaymentCheckResult, type PaymentProblem } from "@/lib/feePaymentCheck";
 
 // The tab: what each company owes Vellon on cash and business-account rides.
-// It lives on the spoke (mgcj 20261226010000 to 20261229000000), written only by
+// It lives on the spoke (mgcj 20261226010000 to 20261231000000), written only by
 // its company_fee_* functions. Every amount is a whole number of cents, and none
 // is worked out here: the database does it, and this file only passes it on.
 
@@ -45,6 +45,20 @@ export type TabMonth = {
 
 export type CardLabel = { brand: string | null; last4: string | null };
 export type PaymentRun = { ran_at: string; checked: number; added: number; problems: number };
+/** What was due when an automatic charge was declined is still not paid (mgcj 20261231000000). */
+export type TabFailing = {
+  since: string;
+  /** Calendar days since then, in the company's zone. */
+  day: number;
+  /** The last of days 0, 3, 5 and 7 that is done. */
+  step: number;
+  /** new: not tried yet. finished, worn: only another card helps. confirm: only Pay now works. */
+  card: "new" | "retry" | "finished" | "confirm" | "worn";
+  declines: number;
+  declined_at: string | null;
+  /** YYYY-MM-DD, the company's own day. null = no more automatic tries. */
+  next_try: string | null;
+};
 export type TabBilling = {
   company_id: string;
   /** false = Vellon paused it. */
@@ -52,6 +66,7 @@ export type TabBilling = {
   limit: number;
   card: CardLabel | null;
   charge: { state: "open" | "failed"; tried_at: string | null } | null;
+  failing: TabFailing | null;
 };
 export type TabPayment = {
   id: string;
@@ -62,7 +77,7 @@ export type TabPayment = {
   reason: string | null;
   by: string | null;
   source: "normal" | "automatic" | "person";
-  why: "limit" | "month_end" | "pay_now" | null;
+  why: "limit" | "month_end" | "pay_now" | "retry" | null;
   brand: string | null;
   last4: string | null;
   intent: string | null;
@@ -78,6 +93,7 @@ export type TabCompany = {
   limit: number;
   card: (CardLabel & { exp_month: number | null; exp_year: number | null }) | null;
   charge: { id: string; state: "open" | "failed"; amount: number; held: number; error: string | null; tried_at: string | null } | null;
+  failing: TabFailing | null;
   payments: TabPayment[];
 };
 
@@ -141,7 +157,7 @@ export async function tabRpc<T>(spoke: Spoke, fn: string, args: Record<string, u
   if (error) {
     if (error.code === "PGRST202")
       throw new TabNotInstalled(
-        `The tab is not on "${spoke.name}" yet: apply mgcj migrations 20261226010000 to 20261229000000 there.`,
+        `The tab is not on "${spoke.name}" yet: apply mgcj migrations 20261226010000 to 20261231000000 there.`,
       );
     throw new Error(error.message);
   }

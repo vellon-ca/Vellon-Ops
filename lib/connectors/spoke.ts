@@ -80,7 +80,7 @@ export function spokeSupabase(spoke: Spoke): SupabaseClient {
 }
 
 /** Calls one of the spoke's Edge Functions with the service-role key. Throws on anything but 2xx. */
-export async function spokeFunction(spoke: Spoke, name: string, body: unknown): Promise<void> {
+export async function spokeFunction<T = unknown>(spoke: Spoke, name: string, body: unknown, timeoutMs = 15_000): Promise<T | null> {
   const res = await fetch(`${requireEnv(`${spoke.credentialKey}_SUPABASE_URL`)}/functions/v1/${name}`, {
     method: "POST",
     headers: {
@@ -88,9 +88,10 @@ export async function spokeFunction(spoke: Spoke, name: string, body: unknown): 
       "Content-Type": "application/json",
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new SpokeError(`${name}: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  return (await res.json().catch(() => null)) as T | null;
 }
 
 // ── Stripe, scoped to the spoke ─────────────────────────────────────

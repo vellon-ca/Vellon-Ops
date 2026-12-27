@@ -4,16 +4,16 @@
 // Layout: claude.ai/artifact/PSNC2JR53Cg9qich2uMJT4, artboards 6 to 9.
 
 import { useState } from "react";
-import { recordPayment, recordReturn, setCharging, setLimit } from "@/app/(app)/[slug]/tab/actions";
+import { recordPayment, recordReturn, setCharging, setLimit, tryCardAgain } from "@/app/(app)/[slug]/tab/actions";
 import { canRecordReturn, paymentProblemText } from "@/lib/feePaymentText";
 import type { PaymentProblem } from "@/lib/feePaymentCheck";
-import type { CardLabel, TabCompany, TabPayment } from "@/lib/tab";
+import type { CardLabel, TabCompany, TabFailing, TabPayment } from "@/lib/tab";
 import { Modal, button, card, cents, dayIn, input, primary, toCents } from "./shared";
 
 const th = "px-4 py-2.5 font-medium";
 const td = "px-4 py-2.5 align-top";
 const link = "text-indigo-300 underline hover:text-indigo-200";
-export type Dialog = "payment" | "limit" | "pause" | null;
+export type Dialog = "payment" | "limit" | "pause" | "retry" | null;
 
 const BRANDS: Record<string, string> = { visa: "Visa", mastercard: "Mastercard", amex: "American Express", discover: "Discover" };
 export const cardName = (c: CardLabel) => `${BRANDS[c.brand ?? ""] ?? "Card"} ••${c.last4 ?? "????"}`;
@@ -77,13 +77,27 @@ function StripeLink({ intent, text }: { intent: string; text: string }) {
   );
 }
 
+/** A plain date that is already the company's own day. */
+const plainDay = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-CA", { month: "short", day: "numeric", timeZone: "UTC" });
+
+/** What happens next by itself, or what is needed instead. */
+function nextStep(f: TabFailing): string {
+  if (f.card === "finished") return "The card is finished, they have to add another";
+  if (f.card === "worn") return "Too many declines, they have to add another card";
+  if (f.card === "confirm") return "Their bank wants them to confirm it with Pay now";
+  if (f.card === "new") return "A new card, tried within the hour";
+  return f.next_try ? `Next try ${plainDay(f.next_try)}` : "No more automatic tries";
+}
+
 export function BillingCards({ co, onOpen }: { co: TabCompany; onOpen: (d: Dialog) => void }) {
   const [y, m] = today(co.time_zone).split("-").map(Number);
   const first = new Date(Date.UTC(y, m, 1)).toLocaleDateString("en-CA", { month: "short", day: "numeric", timeZone: "UTC" });
-  const failed = co.charge?.state === "failed";
+  const f = co.failing;
+  const failed = !!f || co.charge?.state === "failed";
   const owedNote =
     co.balance <= 0 ? (co.balance < 0 ? "A credit, comes off the next fees" : "Nothing to pay")
     : co.charge?.state === "open" ? "A payment is being checked"
+    : f ? `Not paid since ${dayIn(f.since, co.time_zone)}. ${f.day <= 7 ? `Day ${f.day} of 7` : `${f.day} days`}`
     : failed ? "Not paid: the card was declined"
     : !co.card ? "No card to charge"
     : !co.charging ? "Not charged while paused"
@@ -102,13 +116,20 @@ export function BillingCards({ co, onOpen }: { co: TabCompany; onOpen: (d: Dialo
         <p className={big}>{co.card ? cardName(co.card) : "None yet"}</p>
         <p className={`mt-1 ${failed ? "text-red-300" : co.charging ? "text-zinc-400" : "text-amber-300"}`}>
           {!co.charging ? "Charging is paused"
+            : f ? `Declined ${f.declined_at ? dayIn(f.declined_at, co.time_zone) : ""}${co.charge?.error ? ` (${co.charge.error})` : ""}, ${f.declines === 1 ? "1 try" : `${f.declines} tries`}. ${nextStep(f)}`
             : failed ? `Declined ${co.charge!.tried_at ? dayIn(co.charge!.tried_at, co.time_zone) : ""} (${co.charge!.error ?? "no reason given"})`
             : co.card ? `Expires ${String(co.card.exp_month).padStart(2, "0")}/${String(co.card.exp_year).slice(-2)}`
             : "The company adds it in its dashboard"}
         </p>
-        <button onClick={() => onOpen("pause")} className={`mt-2.5 ${link}`}>
-          {co.charging ? "Pause charging" : "Resume charging"}
-        </button>
+        <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-2">
+          {/* Not offered when it cannot work; the database refuses those too. */}
+          {f && co.charging && co.balance >= 50 && co.charge?.state !== "open" && (f.card === "retry" || f.card === "new") && (
+            <button onClick={() => onOpen("retry")} className={link}>Try the card again</button>
+          )}
+          <button onClick={() => onOpen("pause")} className={link}>
+            {co.charging ? "Pause charging" : "Resume charging"}
+          </button>
+        </div>
       </div>
       <div className={box}>
         <p className="text-zinc-400">Limit</p>
@@ -124,7 +145,7 @@ function describePayment(p: TabPayment): { what: string; note: string } {
   const by = p.by ? ` By ${p.by}` : "";
   if (p.kind === "payment_received") return { what: "Recorded by hand", note: `“${p.reason}”${by}` };
   if (p.kind === "charge_returned") return { what: `Went back to ${cardName(p)}`, note: `${p.reason}.${by}` };
-  const why = p.why === "limit" ? "Reached the limit" : p.why === "month_end" ? "After the month ended" : "Pay now";
+  const why = p.why === "limit" ? "Reached the limit" : p.why === "month_end" ? "After the month ended" : p.why === "retry" ? "Tried again after a decline" : "Pay now";
   return { what: cardName(p), note: p.source === "automatic" ? `${why}, added by the check` : why };
 }
 
@@ -193,7 +214,7 @@ export function BillingDialog({
       {error && <p role="alert" className="text-red-300">{error}</p>}
       <div className="flex flex-wrap justify-end gap-3">
         <button onClick={onClose} className={button}>Cancel</button>
-        <button onClick={() => save(go)} disabled={busy || !ready} className={primary}>{busy ? "Saving…" : label}</button>
+        <button onClick={() => save(go)} disabled={busy || !ready} className={primary}>{busy ? (open === "retry" ? "Charging…" : "Saving…") : label}</button>
       </div>
     </>
   );
@@ -255,6 +276,32 @@ export function BillingDialog({
       </Modal>
     );
 
+  if (open === "retry")
+    return (
+      <Modal onClose={onClose} label="Try the card again">
+        <div>
+          <h2 className="text-lg font-semibold">Try the card again?</h2>
+          <p className="mt-1 text-zinc-300">
+            This charges <strong>{cents(co.balance, co.currency)}</strong> to {co.company_name}’s {co.card ? cardName(co.card) : "card"} now.
+          </p>
+          <p className="mt-2 text-zinc-400">
+            Their admins get an email with the result.
+            {co.failing?.next_try && ` If it is declined, the try on ${plainDay(co.failing.next_try)} still happens.`}
+          </p>
+        </div>
+        {error ? (
+          // One click, one try: too many declines and banks refuse good payments too.
+          <>
+            <p role="alert" className="text-red-300">{error}</p>
+            <div className="flex justify-end">
+              <button onClick={onDone} className={button}>Close</button>
+            </div>
+          </>
+        ) : footer(`Charge ${cents(co.balance, co.currency)}`, true, () =>
+          tryCardAgain(slug, { companyId: co.company_id, amount: co.balance }))}
+      </Modal>
+    );
+
   return (
     <Modal onClose={onClose} label={co.charging ? "Pause charging" : "Resume charging"}>
       <div>
@@ -264,6 +311,7 @@ export function BillingDialog({
         <p className="mt-1 text-zinc-300">
           {co.charging
             ? "Its card is not charged and Pay now stops working. The tab keeps counting. A payment already started still finishes."
+              + (co.failing ? " The 7 days end: after you resume, the next charge starts again at day 0." : "")
             : `It owes ${cents(co.balance, co.currency)}. Its card is charged at the limit and after each month again.`}
         </p>
       </div>
