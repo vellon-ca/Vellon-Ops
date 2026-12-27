@@ -4,7 +4,7 @@ import { spokeStripeGet, spokeSupabase, type Spoke } from "@/lib/connectors/spok
 import { checkFeePayments, type PaymentCheckResult, type PaymentProblem } from "@/lib/feePaymentCheck";
 
 // The tab: what each company owes Vellon on cash and business-account rides.
-// It lives on the spoke (mgcj 20261226010000 to 20261231000000), written only by
+// It lives on the spoke (mgcj 20261226010000 to 20270104000000), written only by
 // its company_fee_* functions. Every amount is a whole number of cents, and none
 // is worked out here: the database does it, and this file only passes it on.
 
@@ -70,8 +70,12 @@ export type TabBilling = {
 };
 export type TabPayment = {
   id: string;
-  kind: "card_charge" | "payment_received" | "charge_returned";
+  /** payback: card rides, one row a month. */
+  kind: "card_charge" | "payment_received" | "charge_returned" | "payback";
   at: string;
+  month: string;
+  /** On a payback row: how many. */
+  rides: number | null;
   /** Below zero = it went back to the company. */
   amount: number;
   reason: string | null;
@@ -94,7 +98,13 @@ export type TabCompany = {
   card: (CardLabel & { exp_month: number | null; exp_year: number | null }) | null;
   charge: { id: string; state: "open" | "failed"; amount: number; held: number; error: string | null; tried_at: string | null } | null;
   failing: TabFailing | null;
+  /** Card rides pay towards the tab. `taking`: also charging is not paused and the terms are accepted. */
+  payback: { on: boolean; percent: number; taking: boolean };
   payments: TabPayment[];
+};
+export type PaybackRide = {
+  ride_id: string; ride_ref: string | null; at: string; amount: number; fare: number | null;
+  paid_by: string; service: string | null; account_name: string | null;
 };
 
 /** Cash rides pause without a working card (mgcj 20270101000000). null = the rule does not apply. */
@@ -178,7 +188,7 @@ export async function tabRpc<T>(spoke: Spoke, fn: string, args: Record<string, u
   if (error) {
     if (error.code === "PGRST202")
       throw new TabNotInstalled(
-        `The tab is not on "${spoke.name}" yet: apply mgcj migrations 20261226010000 to 20261231000000 there.`,
+        `The tab is not on "${spoke.name}" yet: apply mgcj migrations 20261226010000 to 20270104000000 there.`,
       );
     throw new Error(error.message);
   }

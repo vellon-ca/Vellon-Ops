@@ -1704,14 +1704,25 @@ export async function returnVellonFee(
 
     let fee: StripeAppFee = await spokeStripeGet(spoke, `/application_fees/${feeId}`);
     if (fee.error) return { ok: false, error: fee.error.message ?? "Stripe could not read the fee." };
-    const amount = fee.amount ?? 0;
+    // Stripe's one fee can hold two things: the ride's own, and what the ride paid towards
+    // the company's tab. Only the first is given back: the second paid a bill, and is not a fee on this ride.
+    const { data: aside, error: pErr } = await mgcj
+      .from("company_fee_paybacks")
+      .select("state, taken_cents")
+      .eq("ride_id", ride.id)
+      .maybeSingle();
+    if (pErr) throw new Error(pErr.message);
+    if (aside?.state === "open")
+      return { ok: false, error: "What this ride paid towards the tab is still being settled. Try again in an hour." };
+    const amount: number = ride.application_fee_cents;
+    const payback = Number(aside?.taken_cents ?? 0);
     const already = fee.amount_refunded ?? 0;
     // The ride row sizes the tax figures and the document; a fee at Stripe that
     // is not the one recorded would make both wrong.
-    if (amount !== ride.application_fee_cents) {
+    if (fee.amount !== amount + payback) {
       return {
         ok: false,
-        error: `Stripe's fee on this charge is ${amount} cents but the ride records ${ride.application_fee_cents}. Not returned — look at the ride first.`,
+        error: `Stripe's fee on this charge is ${fee.amount} cents but the ride records ${amount}${payback ? ` and ${payback} towards the tab` : ""}. Not returned — look at the ride first.`,
       };
     }
 
@@ -1729,7 +1740,7 @@ export async function returnVellonFee(
       refundId = refund.id ?? refundId;
       fee = await spokeStripeGet(spoke, `/application_fees/${feeId}`);
       if ((fee.amount_refunded ?? 0) < amount) {
-        return { ok: false, error: "Stripe accepted the return but the fee does not read as fully returned yet. Try again in a moment." };
+        return { ok: false, error: "Stripe accepted the return but the fee does not read as returned yet. Try again in a moment." };
       }
     }
 

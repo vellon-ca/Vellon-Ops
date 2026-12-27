@@ -13,10 +13,14 @@ export type CompanyEmailProblem = {
   company_id: string;
   company_name: string;
   problem: "not_sent" | "no_admin";
-  kind?: "first_charge" | "receipt" | "declined" | "limit";
+  kind?: keyof typeof EMAIL_KIND;
   error?: string | null;
 };
-const EMAIL_KIND = { first_charge: "first charge notice", receipt: "receipt", declined: "declined card email", limit: "limit change email" };
+const EMAIL_KIND = {
+  first_charge: "first charge notice", receipt: "receipt", declined: "declined card email", limit: "limit change email",
+  waiver_end: "email that cash rides will pause", payback_percent: "email about a new percent from card rides",
+  payback_done: "email that card rides paid what was due",
+};
 
 export function buildTabAlert(
   spokeName: string,

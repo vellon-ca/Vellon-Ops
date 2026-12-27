@@ -507,7 +507,8 @@ export type PaymentRow = { label: string; amount: number };
 export type InvoiceSettled = {
   total: number;
   left: number;
-  payments: { kind: "card_charge" | "payment_received"; at: string; amount: number; brand: string | null; last4: string | null }[];
+  /** payback: every card ride that paid some of it, as one. */
+  payments: { kind: "card_charge" | "payment_received" | "payback"; at: string; amount: number; brand: string | null; last4: string | null; rides?: number | null }[];
 };
 
 // Shared by sendInvoice and previewInvoicePdf: builds the PDF from current
@@ -797,7 +798,8 @@ const BRANDS: Record<string, string> = { visa: "Visa", mastercard: "Mastercard",
 function paymentRows(s: InvoiceSettled, timeZone: string): PaymentRow[] {
   const day = (at: string) => new Date(at).toLocaleDateString("en-CA", { month: "short", day: "numeric", timeZone });
   const rows = s.payments.map((p) => ({
-    label: `${p.kind === "card_charge" ? `${BRANDS[p.brand ?? ""] ?? "Card"} ending ${p.last4 ?? "????"}` : "Payment received"}, ${day(p.at)}`,
+    label: p.kind === "payback" ? `From ${p.rides} card ride${p.rides === 1 ? "" : "s"}`
+      : `${p.kind === "card_charge" ? `${BRANDS[p.brand ?? ""] ?? "Card"} ending ${p.last4 ?? "????"}` : "Payment received"}, ${day(p.at)}`,
     amount: -p.amount / 100,
   }));
   const paid = s.total - s.left;
