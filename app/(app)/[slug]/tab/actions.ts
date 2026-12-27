@@ -3,11 +3,12 @@
 import { requirePlatformOwner } from "@/lib/auth/guard";
 import { loadSpoke, spokeFunction } from "@/lib/connectors/spoke";
 import { writeAudit } from "@/lib/audit";
-import { invoiceStates, runPaymentCheck, settleInvoices, tabRpc, type Parts, type TabCompany, type TabLine, type TabOverview } from "@/lib/tab";
+import { cashRpc, invoiceStates, runPaymentCheck, settleInvoices, tabRpc, type CashCompany, type CashRow, type Parts, type TabCompany, type TabLine, type TabOverview } from "@/lib/tab";
 
 type Result<T> = { ok: true; data: T } | { ok: false; error: string };
 export type TabLines = { time_zone: string; total: number; lines: TabLine[] };
-export type TabData = TabOverview & { invoices: Record<string, string> };
+/** `cash`: null while the cash rule is not installed there. */
+export type TabData = TabOverview & { invoices: Record<string, string>; cash: CashRow[] | null };
 export type CorrectionPreview = { line_id: string | null; now: Parts; change: Parts; after: Parts };
 
 const fail = (e: unknown) => ({ ok: false as const, error: (e as Error).message });
@@ -16,11 +17,12 @@ export async function getTab(slug: string): Promise<Result<TabData>> {
   await requirePlatformOwner();
   try {
     const spoke = await loadSpoke(slug);
-    const [overview, invoices] = await Promise.all([
+    const [overview, invoices, cash] = await Promise.all([
       tabRpc<TabOverview>(spoke, "company_fee_overview"),
       invoiceStates(spoke),
+      cashRpc<CashRow[]>(spoke, "company_cash_list"),
     ]);
-    return { ok: true, data: { ...overview, invoices } };
+    return { ok: true, data: { ...overview, invoices, cash } };
   } catch (e) {
     return fail(e);
   }
@@ -130,6 +132,54 @@ export async function getTabCompany(slug: string, companyId: string): Promise<Re
   try {
     const data = await tabRpc<TabCompany | null>(await loadSpoke(slug), "company_fee_company", { p_company: companyId });
     return data ? { ok: true, data } : { ok: false, error: "No such company." };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function getTabCash(slug: string, companyId: string): Promise<Result<CashCompany | null>> {
+  await requirePlatformOwner();
+  try {
+    return { ok: true, data: await cashRpc<CashCompany>(await loadSpoke(slug), "company_cash_company", { p_company: companyId }) };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** Cash rides although the card is missing or a payment is overdue. Replaces an earlier one. */
+export async function allowCash(
+  slug: string,
+  input: { companyId: string; until: string | null; reason: string },
+): Promise<Result<null>> {
+  const owner = await requirePlatformOwner();
+  if (!input.reason.trim()) return { ok: false, error: "Write a reason." };
+  try {
+    const spoke = await loadSpoke(slug);
+    await tabRpc(spoke, "company_cash_allow", {
+      p_company: input.companyId, p_until: input.until, p_reason: input.reason, p_by: owner.email ?? owner.id,
+    });
+    await writeAudit({
+      actorUserId: owner.id, projectSlug: spoke.slug, action: "tab.cash_allow", target: input.companyId,
+      after: { until: input.until, reason: input.reason.trim() },
+    });
+    // A short one warns the company now. If this fails the hourly job sends it.
+    await spokeFunction(spoke, "company-fee-charge", { action: "emails", company: input.companyId }).catch((e) =>
+      console.error("[tab] waiver email left for the hourly job:", e),
+    );
+    return { ok: true, data: null };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function endCash(slug: string, input: { companyId: string }): Promise<Result<null>> {
+  const owner = await requirePlatformOwner();
+  try {
+    const spoke = await loadSpoke(slug);
+    const ended = await tabRpc<boolean>(spoke, "company_cash_allow_end", { p_company: input.companyId, p_by: owner.email ?? owner.id });
+    if (ended)
+      await writeAudit({ actorUserId: owner.id, projectSlug: spoke.slug, action: "tab.cash_end", target: input.companyId });
+    return { ok: true, data: null };
   } catch (e) {
     return fail(e);
   }

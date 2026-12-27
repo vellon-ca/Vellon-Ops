@@ -8,7 +8,7 @@ import { recordPayment, recordReturn, setCharging, setLimit, tryCardAgain } from
 import { canRecordReturn, paymentProblemText } from "@/lib/feePaymentText";
 import type { PaymentProblem } from "@/lib/feePaymentCheck";
 import type { CardLabel, TabCompany, TabFailing, TabPayment } from "@/lib/tab";
-import { Modal, button, card, cents, dayIn, input, primary, toCents } from "./shared";
+import { Modal, button, card, cents, dayIn, input, plainDay, primary, toCents } from "./shared";
 
 const th = "px-4 py-2.5 font-medium";
 const td = "px-4 py-2.5 align-top";
@@ -77,9 +77,6 @@ function StripeLink({ intent, text }: { intent: string; text: string }) {
   );
 }
 
-/** A plain date that is already the company's own day. */
-const plainDay = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-CA", { month: "short", day: "numeric", timeZone: "UTC" });
-
 /** What happens next by itself, or what is needed instead. */
 function nextStep(f: TabFailing): string {
   if (f.card === "finished") return "The card is finished, they have to add another";
@@ -89,7 +86,7 @@ function nextStep(f: TabFailing): string {
   return f.next_try ? `Next try ${plainDay(f.next_try)}` : "No more automatic tries";
 }
 
-export function BillingCards({ co, onOpen }: { co: TabCompany; onOpen: (d: Dialog) => void }) {
+export function BillingCards({ co, onOpen, children }: { co: TabCompany; onOpen: (d: Dialog) => void; children?: React.ReactNode }) {
   const [y, m] = today(co.time_zone).split("-").map(Number);
   const first = new Date(Date.UTC(y, m, 1)).toLocaleDateString("en-CA", { month: "short", day: "numeric", timeZone: "UTC" });
   const f = co.failing;
@@ -105,7 +102,7 @@ export function BillingCards({ co, onOpen }: { co: TabCompany; onOpen: (d: Dialo
   const box = `${card} p-4 text-sm`;
   const big = "mt-2 text-2xl font-semibold text-zinc-100";
   return (
-    <section className="grid gap-4 sm:grid-cols-3">
+    <section className={`grid gap-4 ${children ? "sm:grid-cols-2 lg:grid-cols-4" : "sm:grid-cols-3"}`}>
       <div className={box}>
         <p className="text-zinc-400">Owed now</p>
         <p className={big}>{cents(co.balance, co.currency)}</p>
@@ -137,6 +134,7 @@ export function BillingCards({ co, onOpen }: { co: TabCompany; onOpen: (d: Dialo
         <p className="mt-1 text-zinc-400">Charged as soon as the tab reaches it</p>
         <button onClick={() => onOpen("limit")} className={`mt-2.5 ${link}`}>Change</button>
       </div>
+      {children}
     </section>
   );
 }

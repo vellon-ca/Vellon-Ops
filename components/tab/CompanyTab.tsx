@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fixProblem,
   getTab,
+  getTabCash,
   getTabCompany,
   getTabLines,
   previewCorrection,
@@ -14,8 +15,9 @@ import {
   type TabData,
   type TabLines,
 } from "@/app/(app)/[slug]/tab/actions";
-import type { TabCompany, TabLine, TabProblem } from "@/lib/tab";
+import type { CashCompany, TabCompany, TabLine, TabProblem } from "@/lib/tab";
 import { BillingCards, BillingDialog, PaymentProblems, PaymentsTable, type Dialog } from "./Payments";
+import { CashDialog, CashHistory, CashTile } from "./Cash";
 import { InvoiceState } from "./TabDashboard";
 import { Modal, button, card, cents, dayIn, describeProblem, input, monthName, primary, toCents } from "./shared";
 
@@ -34,6 +36,8 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
   const [correcting, setCorrecting] = useState<TabLine | null>(null);
   const [co, setCo] = useState<TabCompany | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
+  const [cash, setCash] = useState<CashCompany | null>(null);
+  const [cashOpen, setCashOpen] = useState(false);
 
   const months = (data?.months ?? []).filter((m) => m.company_id === companyId);
   const problems = (data?.problems ?? []).filter((p) => p.company_id === companyId);
@@ -43,10 +47,11 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
   const currency = co?.currency ?? months[0]?.currency ?? "CAD";
 
   const load = useCallback(async () => {
-    const [res, own] = await Promise.all([getTab(slug), getTabCompany(slug, companyId)]);
+    const [res, own, c] = await Promise.all([getTab(slug), getTabCompany(slug, companyId), getTabCash(slug, companyId)]);
     if (res.ok) setData(res.data);
     if (own.ok) setCo(own.data);
-    setError(!res.ok ? res.error : !own.ok ? own.error : null);
+    if (c.ok) setCash(c.data);
+    setError(!res.ok ? res.error : !own.ok ? own.error : !c.ok ? c.error : null);
   }, [slug, companyId]);
 
   // Only the latest request may land: a slow month must not replace a newer one.
@@ -74,6 +79,7 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
     setFixing(null);
     setCorrecting(null);
     setDialog(null);
+    setCashOpen(false);
     load();
     router.refresh();
   };
@@ -133,7 +139,12 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
       )}
 
       {co && <PaymentProblems slug={slug} problems={payProblems} timeZone={co.time_zone} onDone={done} />}
-      {co && <BillingCards co={co} onOpen={setDialog} />}
+      {co && (
+        <BillingCards co={co} onOpen={setDialog}>
+          {cash && <CashTile co={co} cash={cash} onOpen={() => setCashOpen(true)} />}
+        </BillingCards>
+      )}
+      {co && cash && <CashHistory co={co} cash={cash} />}
 
       {data && months.length === 0 && <p className={`${card} p-4 text-sm text-zinc-300`}>No lines yet.</p>}
 
@@ -265,6 +276,9 @@ export function CompanyTab({ slug, companyId }: { slug: string; companyId: strin
 
       {co && dialog && (
         <BillingDialog slug={slug} co={co} open={dialog} onClose={() => setDialog(null)} onDone={done} />
+      )}
+      {co && cash?.status && cashOpen && (
+        <CashDialog slug={slug} co={co} status={cash.status} onClose={() => setCashOpen(false)} onDone={done} />
       )}
       {fixing && <FixDialog slug={slug} problem={fixing} onClose={() => setFixing(null)} onDone={done} />}
       {correcting && shown && (
