@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, useTransition } from "react";
 import { FLAT_FEES, TAX_LABEL_MAX, slugPreview, type FlatFees } from "@/lib/companyIdentity";
-import { COUNTRIES, countryOf } from "@/lib/countries";
+import { COUNTRIES, countryOf, unitWord } from "@/lib/countries";
 import { useSearchParams } from "next/navigation";
 import {
   createCompany,
@@ -27,7 +27,8 @@ type CompanyInput = {
   slug: string;
   platformFeePercent: number;
   baseFare: number;
-  ratePerKm: number;
+  /** Per km, or per mile where the country uses miles. */
+  rate: number;
   hstNumber: string;
   billingEmail: string;
   billingAddress: string;
@@ -121,7 +122,7 @@ export function OnboardingWizard({ slug }: { slug: string }) {
         name: data.name,
         platformFeePercent: data.platformFeePercent,
         baseFare: data.baseFare,
-        ratePerKm: data.ratePerKm,
+        rate: data.rate,
         hstNumber: data.hstNumber,
         billingEmail: data.billingEmail,
         billingAddress: data.billingAddress,
@@ -201,7 +202,7 @@ export function OnboardingWizard({ slug }: { slug: string }) {
                   slug: String(f.get("slug") || ""),
                   platformFeePercent: Number(f.get("fee")),
                   baseFare: Number(f.get("base")),
-                  ratePerKm: Number(f.get("rate")),
+                  rate: Number(f.get("rate")),
                   hstNumber: String(f.get("hst") || ""),
                   billingEmail: String(f.get("billingEmail") || ""),
                   billingAddress: String(f.get("billingAddress") || ""),
@@ -260,7 +261,7 @@ export function OnboardingWizard({ slug }: { slug: string }) {
                 ))}
               </select>
               <p className="text-xs text-zinc-500">
-                Sets the currency and the Stripe account&rsquo;s country. It cannot
+                Sets the currency, km or miles, and the Stripe account&rsquo;s country. It cannot
                 be changed once the company has a Stripe account or a ride.
               </p>
             </div>
@@ -289,7 +290,7 @@ export function OnboardingWizard({ slug }: { slug: string }) {
                 />
               </div>
               <div className="space-y-1.5">
-                <label className={label}>Per km{abroad && ` (${country.currency})`}</label>
+                <label className={label}>Per {unitWord(country.distanceUnit)}{abroad && ` (${country.currency})`}</label>
                 <input
                   name="rate"
                   type="number"
