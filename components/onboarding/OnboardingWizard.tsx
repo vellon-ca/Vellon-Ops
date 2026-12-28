@@ -14,6 +14,7 @@ import {
   type DispatcherResult,
   type CompanyDetail,
 } from "@/app/(app)/[slug]/onboarding/actions";
+import { getOpenCountries } from "@/app/(app)/[slug]/configuration/countries/actions";
 import { DirectAccountPanel } from "./DirectAccountPanel";
 
 const STEPS = ["Company", "Admin", "Dispatchers", "Invites", "Stripe", "Done"] as const;
@@ -62,6 +63,15 @@ export function OnboardingWizard({ slug }: { slug: string }) {
   const [countryCode, setCountryCode] = useState("CA");
   const country = countryOf(countryCode)!;
   const abroad = country.code !== "CA";
+  // Null until read, or if it could not be: nothing is greyed out then, and the
+  // database still refuses a closed country.
+  const [openCountries, setOpenCountries] = useState<string[] | null>(null);
+  useEffect(() => {
+    getOpenCountries(slug).then((res) => {
+      if (res.ok) setOpenCountries(res.data);
+    });
+  }, [slug]);
+  const isClosed = (code: string) => openCountries !== null && !openCountries.includes(code);
 
   // carried state
   const [companyId, setCompanyId] = useState<string | null>(null);
@@ -255,8 +265,8 @@ export function OnboardingWizard({ slug }: { slug: string }) {
                 className={input}
               >
                 {COUNTRIES.map((c) => (
-                  <option key={c.code} value={c.code}>
-                    {c.name} ({c.currency})
+                  <option key={c.code} value={c.code} disabled={isClosed(c.code)}>
+                    {c.name} ({c.currency}){isClosed(c.code) && " · closed"}
                   </option>
                 ))}
               </select>
@@ -264,6 +274,12 @@ export function OnboardingWizard({ slug }: { slug: string }) {
                 Sets the currency, km or miles, and the Stripe account&rsquo;s country. It cannot
                 be changed once the company has a Stripe account or a ride.
               </p>
+              {isClosed(countryCode) && (
+                <p className="text-xs text-amber-400">
+                  {country.name} is closed to new companies. Open it in Configuration, under
+                  Countries.
+                </p>
+              )}
             </div>
             {/* key: a new country clears amounts typed in another currency. */}
             <div key={`fares-${countryCode}`} className="grid grid-cols-3 gap-3">

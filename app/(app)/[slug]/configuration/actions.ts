@@ -165,7 +165,7 @@ export async function updateFeeTax(
       if (!settings?.hst_number) {
         return {
           ok: false,
-          error: "Enter Vellon's GST/HST number above before turning fee tax on for production.",
+          error: "Enter Vellon's GST/HST number under Invoice details before turning fee tax on for production.",
         };
       }
     }

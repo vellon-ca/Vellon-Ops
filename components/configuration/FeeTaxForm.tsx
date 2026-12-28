@@ -7,7 +7,7 @@ import {
   type FeeTaxConfig,
 } from "@/app/(app)/[slug]/configuration/actions";
 
-const card = "mt-8 rounded-xl border border-zinc-800 bg-zinc-900/40 p-6";
+const card = "max-w-2xl rounded-xl border border-zinc-800 bg-zinc-900/40 p-6";
 const input =
   "rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-accent";
 const label = "block text-sm font-medium text-zinc-400";
@@ -15,7 +15,7 @@ const label = "block text-sm font-medium text-zinc-400";
 // Whether Vellon's OWN fee carries GST/HST on this project, and from when.
 // Per project (it lives in the spoke's platform_fee_tax table) so dev can be
 // "registered" for testing while prod is not. The registration NUMBER is the
-// HST number field above — hub-global, and only what gets printed.
+// HST number under Invoice details — hub-global, and only what gets printed.
 export function FeeTaxForm({ slug }: { slug: string }) {
   const [config, setConfig] = useState<FeeTaxConfig | null>(null);
   const [date, setDate] = useState("");
@@ -45,7 +45,7 @@ export function FeeTaxForm({ slug }: { slug: string }) {
 
   return (
     <div className={card}>
-      <h2 className="text-base font-semibold text-zinc-100">Tax on Vellon&apos;s fee</h2>
+      <h1 className="text-xl font-semibold text-zinc-100">Tax on Vellon&apos;s fee</h1>
       <p className="mt-1 text-sm text-zinc-500">
         Once Vellon is GST/HST-registered, its fee is taxed at each company&apos;s
         own rate, on top of the fee: taken with the fee on a card fare, and

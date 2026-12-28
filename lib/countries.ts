@@ -1,10 +1,9 @@
 // The countries a taxi company can operate in, for onboarding and Edit.
-// Currency and unit mirror mgcj-app supabase/functions/_shared/countryProfiles.ts
-// and must match a row of mgcj's CHECK companies_country_supported.
+// Currency, unit and zones must match mgcj's tables countries and
+// country_time_zones (20270106000000): its foreign keys refuse anything else.
 //
-// A row here does NOT open a country. The database alone decides that (that
-// CHECK, and companies_timezone_allowed), so a closed one is offered and then
-// refused with a clear message.
+// A row here does NOT open a country: countries.is_open does, per project,
+// from Configuration > Countries.
 
 export type CountryCode = "CA" | "US" | "GB" | "IE" | "FR";
 
