@@ -25,16 +25,17 @@ export type ActionResult<T> =
   | { ok: true; data: T }
   | { ok: false; error: string; duplicate?: boolean };
 
-// The database decides which countries and time zones are open, so a refusal
-// from those two CHECKs is an expected answer, not a fault.
-function closedCountryError(
+// The database decides which countries are open and which zones each has, so a
+// refusal from either is an expected answer, not a fault (mgcj 20270106000000).
+function countryRefusal(
   error: { code?: string; message: string } | null,
   countryName: string,
 ): string | null {
-  return error?.code === "23514" &&
-    /companies_country_supported|companies_timezone_allowed/.test(error.message)
-    ? `${countryName} is not open yet: this project's database does not accept its country or time zone. Nothing was created.`
-    : null;
+  if (error?.code === "23514" && /is closed to new companies/.test(error.message))
+    return `${countryName} is closed to new companies. Open it in Configuration, under Countries. Nothing was created.`;
+  if (error?.code === "23503" && /companies_country_/.test(error.message))
+    return `This project's database does not have that currency, unit or time zone for ${countryName}. Nothing was created.`;
+  return null;
 }
 
 // Stamped on each trip at booking (ride, courier, Priority) or read when a fee
@@ -173,7 +174,7 @@ export async function createCompany(
       };
     return {
       ok: false,
-      error: closedCountryError(error, country.name) ?? error?.message ?? "Failed to create company.",
+      error: countryRefusal(error, country.name) ?? error?.message ?? "Failed to create company.",
     };
   }
 

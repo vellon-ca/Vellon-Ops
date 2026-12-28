@@ -12,7 +12,7 @@ const input =
   "w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-accent";
 const label = "block text-sm font-medium text-zinc-400";
 
-export function ConfigurationForm({ slug }: { slug: string }) {
+export function ConfigurationForm() {
   const [settings, setSettings] = useState<PlatformSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -44,7 +44,7 @@ export function ConfigurationForm({ slug }: { slug: string }) {
 
   return (
     <div>
-      <h1 className="text-xl font-semibold text-zinc-100">Configuration</h1>
+      <h1 className="text-xl font-semibold text-zinc-100">Invoice details</h1>
       <p className="mt-1 text-sm text-zinc-500">
         Vellon&apos;s own business details — used as the letterhead/footer on
         generated cash invoices. Every field is optional; leave anything blank
